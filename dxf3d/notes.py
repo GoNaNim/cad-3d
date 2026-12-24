@@ -1,0 +1,79 @@
+"""도면 문자(주기·지시선 문자)에서 두께·깊이를 읽는다.
+
+알아듣는 예
+  t10, t=10, 두께 10, THK 10                → 판 두께
+  2-Ø6.6 관통, Ø5 깊이 12, 4-Ø8 THRU        → 원 구멍 (개수 확인)
+  카운터보어 Ø11 깊이 6.5                    → Ø11 원 영역을 6.5 깊이로
+  포켓 20×30 깊이 8, 창 10×15 관통           → 해당 크기 사각 영역
+  슬롯 8×48 깊이 5                          → 해당 크기 장공 영역
+  단(턱) 폭 20 깊이 10                       → 바깥 윤곽에 붙은 폭 20 영역
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+NUM = r"(\d+(?:\.\d+)?)"
+DEPTH_RE = re.compile(r"(?:깊이|DEPTH|DP|DEEP|↧)\s*[:=]?\s*" + NUM, re.I)
+THRU_RE = re.compile(r"관통|THRU|THROUGH", re.I)
+HOLE_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?Ø\s*" + NUM)
+SIZE_RE = re.compile(NUM + r"\s*[×xX*]\s*" + NUM)
+WIDTH_RE = re.compile(r"(?:폭|WIDTH|W)\s*[:=]?\s*" + NUM, re.I)
+STEP_RE = re.compile(r"단|턱|STEP|SHOULDER", re.I)
+SLOT_RE = re.compile(r"슬롯|장공|SLOT", re.I)
+THICK_RE = [re.compile(r"(?:^|[\s,(])[tT]\s*=?\s*" + NUM + r"(?![\d.×xX])"),
+            re.compile(r"(?:두께|THK|THICKNESS)\s*[:=]?\s*" + NUM, re.I)]
+BOTTOM_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|BOTTOM|BACK\s*SIDE", re.I)
+
+
+@dataclass
+class Note:
+    kind: str            # 'hole' | 'rect' | 'slot' | 'step'
+    text: str
+    depth: float | None  # None = 관통
+    dia: float = 0.0
+    count: int = 0
+    size: tuple = ()
+    width: float = 0.0
+    matched: int = 0
+
+
+def parse_thickness(texts):
+    found = []
+    for t in texts:
+        if HOLE_RE.search(t.text) or SIZE_RE.search(t.text):
+            continue
+        for rx in THICK_RE:
+            m = rx.search(t.text)
+            if m:
+                found.append((float(m.group(1)), t.text))
+                break
+    return found
+
+
+def parse_notes(texts, warn):
+    notes = []
+    for t in texts:
+        s = t.text.strip()
+        d = DEPTH_RE.search(s)
+        thru = THRU_RE.search(s)
+        if not (d or thru):
+            continue
+        if BOTTOM_RE.search(s):
+            warn(f"아래쪽에서 가공하는 지시는 아직 지원하지 않아 건너뜁니다: '{s}'")
+            continue
+        depth = None if (thru and not d) else float(d.group(1))
+        m = HOLE_RE.search(s)
+        if m:
+            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=int(m.group(1) or 0)))
+            continue
+        if STEP_RE.search(s) and WIDTH_RE.search(s):
+            notes.append(Note("step", s, depth, width=float(WIDTH_RE.search(s).group(1))))
+            continue
+        m = SIZE_RE.search(s)
+        if m:
+            size = tuple(sorted((float(m.group(1)), float(m.group(2)))))
+            notes.append(Note("slot" if SLOT_RE.search(s) else "rect", s, depth, size=size))
+            continue
+        warn(f"깊이 지시를 읽었지만 어느 형상인지 알 수 없습니다: '{s}'")
+    return notes
