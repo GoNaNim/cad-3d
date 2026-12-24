@@ -268,8 +268,9 @@ def split_views(sheet, tol):
 
 
 def _slant(v):
+    # 길이로 잰다: 원통끼리 만나는 곡선처럼 잘게 쪼갠 짧은 빗금이 많아도 정투상도는 정투상도
     ls = [e for e in v.edges if e.kind == "line"]
-    v.slanted_ratio = sum(_is_slanted(e) for e in ls) / max(1, len(ls))
+    v.slanted_ratio = sum(e.length for e in ls if _is_slanted(e)) / max(1e-9, sum(e.length for e in ls))
 
 
 def _touch(a, b, tol):
@@ -345,20 +346,23 @@ def pick_plan_front(views, texts, warn):
 
 
 # ---------------------------------------------------------------- 축척
-RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*$")
+RATIO_IN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)")
+SCALE_WORD_RE = re.compile(r"척도|SCALE|^\s*S\s*=", re.I)
 NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 
 
 def find_scale(texts, views, warn, cli_scale=None):
     if cli_scale:
         return cli_scale, "명령줄"
+    # 표제란 척도: '척도'·'SCALE'·'S=' 칸 옆의 '1 : 2'·'1/2', 또는 한 글에 'SCALE 1:2'·'S=1/2'
     title = None
-    has_scale_word = any(re.search(r"척도|SCALE", t.text, re.I) for t in texts)
+    has_scale_word = any(SCALE_WORD_RE.search(t.text) for t in texts)
     for t in texts:
-        m = RATIO_RE.match(t.text)
+        m = RATIO_IN_RE.search(t.text) if SCALE_WORD_RE.search(t.text) else RATIO_RE.match(t.text)
         if m and has_scale_word:
             a, b = float(m.group(1)), float(m.group(2))
-            if a > 0:
+            if a > 0 and b > 0:
                 title = b / a
                 break
     nums = [float(m.group(1)) for t in texts if (m := NUM_RE.match(t.text))]
@@ -367,10 +371,11 @@ def find_scale(texts, views, warn, cli_scale=None):
     def score(s):
         return sum(1 for n in nums if any(abs(x * s - n) <= 0.02 * max(1.0, n) for x in extents))
 
-    cands = {1.0}
+    # 표제란 척도가 없으면 흔한 척도 중 치수 숫자와 가장 많이 맞는 것(같으면 1:1)
+    cands = [1.0] if title else [1.0, 2.0, 2.5, 5.0, 10.0, 0.5, 0.2]
     if title:
-        cands.add(title)
-    best = max(cands, key=lambda s: (score(s), s == title))
+        cands.append(title)
+    best = max(cands, key=lambda s: (score(s), s == title, s == 1.0))
     if title and best != title and score(best) > score(title):
         warn(f"표제란 척도(1:{title:g})와 치수 숫자가 맞지 않아 치수 기준 배율 {best:g}을 썼습니다.")
         return best, "치수 대조"

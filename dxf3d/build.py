@@ -26,7 +26,16 @@ LAYER_THICK_RE = re.compile(r"(?:THK|THICK|^T|두께)[_\-\s]*(\d+(?:\.\d+)?)", r
 LAYER_THRU_RE = re.compile(r"THRU|관통", re.I)
 THRU = float("inf")
 VIEW_KO = {"front": "정면도", "right": "우측면도", "left": "좌측면도"}
-SIDE_KO = {"top": "위", "bottom": "아래", "front": "앞", "right": "오른쪽", "left": "왼쪽"}
+SIDE_KO = {"top": "위", "bottom": "아래", "front": "앞", "right": "오른쪽", "left": "왼쪽", "back": "뒤"}
+OPPOSITE = {"front": "back", "right": "left", "left": "right"}
+
+
+@dataclass
+class _Ring:
+    """숨은 원으로 찾은 뒤쪽 구멍처럼 고리가 없는 면의 자리."""
+    area: float
+    poly: list = field(default_factory=list)
+    hedges: list = field(default_factory=list)
 
 
 class ConvertError(Exception):
@@ -57,6 +66,11 @@ class Face:
     csk: bool = False
     entry: float = 0.0              # 보스 안 구멍: 보스 윗면에서 시작
     from_note: bool = False
+    side_pocket: bool = False       # 옆 투상도 안쪽의 원 아닌 면(옆면 포켓 후보)
+    view_side: str | None = None    # 뒤쪽 구멍: 숨은 원이 보인 투상도
+    is_outline: bool = False
+    views_looked: bool = False
+    pending: bool = False           # 해석이 둘 이상이라 사용자가 골라야 함
 
     @property
     def area(self):
@@ -258,7 +272,7 @@ def _largest_outer(reg):
     return max(reg.roots, key=lambda r: abs(r[1].area))[1]
 
 
-def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn):
+def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn, ask):
     """같은 지름·다른 깊이 구멍 주기를 원마다 정면·측면 숨은선으로 가른다."""
     def hid_in(v):
         if v is None:
@@ -310,7 +324,8 @@ def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, t
         f.source, f.from_note = f"주기 '{n.text}' (숨은선 깊이로 가림)", True
 
     def room(n):
-        return (n.count or math.inf) - n.matched
+        # 개수 표시가 없는 주기(예: "Ø5.5 깊이 4")는 구멍 하나로 본다. 카운터보어 줄은 개수를 윗줄에 적으므로 제한 없음
+        return (n.count or (math.inf if n.cbore else 1)) - n.matched
 
     changed = True
     while changed:
@@ -334,15 +349,28 @@ def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, t
             warn(f"주기 '{n.text}'는 {n.count}개인데 같은 지름의 다른 깊이 구멍과 숨은선으로 가른 결과 {n.matched}개입니다. 확인해 주세요.")
     for f in circles:
         if id(f) not in used:
-            names = ", ".join(f"'{n.text}'" for n, hs in amb if f in hs)
-            warn(f"{f.label()}은 같은 지름 주기가 여럿({names})이라 깊이를 가리지 못했습니다.")
+            ns = [n for n, hs in amb if f in hs]
+            names = ", ".join(f"'{n.text}'" for n in ns)
+            warn(f"{f.label()}은 같은 지름 주기가 여럿({names})이라 깊이를 가리지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
+            opts = []
+            for n in ns:
+                d = THRU if n.depth is None else n.depth
+                if d not in [o[1] for o in opts]:
+                    opts.append(("관통" if d == THRU else f"깊이 {d:g}", d))
+            ask(f, f"{f.label()}: 같은 지름 주기가 여럿이라 어느 깊이인지 모릅니다", opts)
 
 
 def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05, scale=None,
             ignore=None, formats=("step", "stl"), strict=False):
     dxf_path = Path(dxf_path)
-    warnings, assumptions = [], []
+    warnings, assumptions, choices = [], [], []
     warn = warnings.append
+
+    def ask(f, title, options):
+        """해석이 둘 이상: 하나를 골라 조용히 만들지 않는다. 그 형상은 깎지 않고 보고서 '고르기'에 남긴다
+        (웹 CAD는 확인 창에서 고르게 함. 파이썬은 --choose 같은 선택 입력이 없으므로 만들지 않음)."""
+        f.depth, f.pending, f.source = 0.0, True, "고르기 필요"
+        choices.append({"형상": f.label(), "물음": title, "보기": [o[0] for o in options]})
     doc = ezdxf.readfile(dxf_path)
     sheet = read_sheet(doc, DEFAULT_IGNORE if ignore is None else ignore)
     if not sheet.items:
@@ -409,12 +437,36 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             side_regs.append((side_kind, side_view, regions(place(side_view, side_view.edges), gap, side_kind, side_view)))
         else:
             warn(f"측면도 크기({side_view.w * s:.1f}×{side_view.h * s:.1f})가 평면도 깊이·두께와 달라 쓰지 않았습니다.")
+    # 옆 투상도 안쪽의 닫힌 면: 원 = 옆면 구멍, 그 밖 = 옆면 포켓 후보(깊이는 주기나 평면도 숨은선)
     for side, view, reg in side_regs:
+        rc = {c for c, _ in reg.roots}
         for f in reg.faces:
-            if f.kind == "원" and not f.on_outline and f.comp not in {c for c, _ in reg.roots}:
-                faces.append(f)          # 옆면 구멍 후보
+            if not f.on_outline and f.comp not in rc:
+                if f.kind != "원":
+                    f.side_pocket = True
+                faces.append(f)
             else:
                 f.depth = 0.0
+    # 옆 투상도의 숨은 원 → 반대쪽(뒤·왼쪽) 면에서 뚫은 구멍 후보.
+    # 숨은 호를 중심·반지름으로 묶어 한 바퀴가 되면 원으로 본다(다른 숨은선과 겹쳐 잘게 나뉘어도)
+    back_faces = []
+    for sd, view, _ in side_regs:
+        arcs = [e for it in sheet.hidden if _contains(view.bbox, it.bbox, gap) for e in place(view, it.edges) if e.kind == "arc"]
+        groups = []
+        for e in arcs:
+            g = next((q for q in groups if _same_circle(q[0], e)), None)
+            if g:
+                g[1] += e.a1 - e.a0
+            else:
+                groups.append([e, e.a1 - e.a0])
+        for e, sweep in groups:
+            if sweep < 2 * math.pi - 0.05:
+                continue
+            dia = _r(2 * e.r)
+            if any(x.side == OPPOSITE[sd] and _num_close(x.dia, dia) and math.dist(x.center, e.c) < 0.05 for x in back_faces):
+                continue
+            back_faces.append(Face(-1, _Ring(math.pi * e.r * e.r), -1, None, OPPOSITE[sd], view, kind="원", dia=dia,
+                                   center=tuple(e.c), size=(dia, dia), layer="HIDDEN", view_side=sd))
 
     # ---- 평면도 숨은선 → 아래쪽 형상 후보
     hid = [e for it in sheet.hidden if _contains(plan.bbox, it.bbox, gap) for e in it.edges]
@@ -456,8 +508,44 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     def size_hit(f, sz):
         return len(f.size) == 2 and _num_close(f.size[0], sz[0]) and _num_close(f.size[1], sz[1])
 
+    # 단(턱) 주기가 외형(평면도 선·정면도·측면도 외형)에 이미 그려진 턱이면 따로 깎을 것 없이 확인만 한다
+    def outline_segs(poly, flip_u):
+        segs = [(poly[i], poly[(i + 1) % len(poly)]) for i in range(len(poly))]
+        return [((D - a[0], a[1]), (D - b[0], b[1])) for a, b in segs] if flip_u else segs
+
+    # 평면도는 윤곽만이 아니라 안쪽 선(리브 옆면 등)도 본다
+    outlines = {"plan": [(top.g.verts[u], top.g.verts[v]) for u, v, e in top.g.edges if e.kind == "line"]}
+    for sd, _, reg in side_regs:
+        o = _largest_outer(reg)
+        if o is not None:
+            outlines[sd] = outline_segs(o.poly, sd == "left")
+
+    def has_line(segs, k, val):
+        return any(abs(a[k] - b[k]) < 1e-3 and _num_close(a[k], val, 0.1) and abs(a[1 - k] - b[1 - k]) > 0.5 for a, b in segs or [])
+
+    def step_shown(n):
+        d = n.depth
+        if d is None:
+            return False
+        side = "back" if n.back else (n.at or "top")
+        side_seg = outlines.get("right") or outlines.get("left")
+        if side == "top":
+            return has_line(outlines.get("front"), 1, T - d) or has_line(side_seg, 1, T - d)
+        if side == "right":
+            return has_line(outlines["plan"], 0, W - d) or has_line(outlines.get("front"), 0, W - d)
+        if side == "left":
+            return has_line(outlines["plan"], 0, d) or has_line(outlines.get("front"), 0, d)
+        if side == "front":
+            return has_line(outlines["plan"], 1, d) or has_line(side_seg, 0, d)
+        if side == "back":
+            return has_line(outlines["plan"], 1, D - d) or has_line(side_seg, 0, D - d)
+        return False
+
     def hits_of(n):
-        pool = bottom_faces if n.side == "bottom" else [f for f in faces if not f.is_main]
+        pool = bottom_faces if n.side == "bottom" else back_faces if n.back else [f for f in faces if not f.is_main]
+        # (앞)·(오른쪽)·(왼쪽) 표시가 있으면 그 면의 형상만
+        if n.at and n.at != "top" and not n.back and n.side != "bottom":
+            pool = [f for f in pool if f.side == n.at]
         hits = []
         for f in pool:
             if n.kind in ("hole", "boss", "island", "csk") and f.kind == "원" and _num_close(f.dia, n.dia):
@@ -502,6 +590,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             if not hits:
                 continue
         n.matched = len(hits)
+        if not hits and n.kind == "step" and step_shown(n):
+            n.matched, n.explained = 1, True
+            continue
         if not hits:
             where = "평면도 숨은선" if n.side == "bottom" else "투상도"
             warn(f"주기 '{n.text}'에 맞는 형상을 {where}에서 찾지 못했습니다.")
@@ -528,7 +619,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 continue
             if f.depth is None:
                 f.depth, f.source, f.from_note = d, f"주기 '{n.text}'", True
-            if f.side == "bottom" and f not in faces:
+            if (f.side == "bottom" or f in back_faces) and f not in faces:
                 faces.append(f)
 
     # 두께: 정면도 높이에 위로 솟은 보스가 들어 있으면 뺀다
@@ -542,7 +633,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         return h.depth
 
     if amb:
-        _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn)
+        _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn, ask)
 
     # 깊이는 형상이 시작하는 면에서 잰다: 포켓·단 바닥에 있는 구멍·2단 포켓은 바닥 깊이를 더한다
     # (카운터보어 안쪽 구멍처럼 원 안의 원은 윗면 기준 그대로)
@@ -568,15 +659,269 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 f.depth = _r(fl + f.depth)
                 f.source += f" (바닥 {fl:g}에서)"
 
-    # ---- 정면도·측면도 외형으로 본체 자르기 (깊이 가정 전에 해 둬야 단을 알아본다)
+    # ---- 외형(정면도·측면도) → 이미 낮아진 면인지 2D로 판정
+    sil = []                                  # (side, reg, outer)
+    for side, view, reg in side_regs:
+        o = _largest_outer(reg)
+        if o is not None and len(o.hedges) > 4:
+            sil.append((side, reg, o))
+    silhouettes = [VIEW_KO[x[0]] for x in sil]
+
+    def _u_of(side, p):
+        return p[0] if side == "front" else p[1] if side == "right" else D - p[1]
+
+    def lowered_by(f, x):
+        p = _inner_point(f)
+        return p is not None and not point_in_poly((_u_of(x[0], p), T - 0.05), x[2].poly)
+
+    def lowered(f):
+        return any(lowered_by(f, x) for x in sil)
+
+    # ---- 솟은 부분(허브·보스): 외형으로 낮아진 면 H 안에 낮아지지 않은 면 P가 있으면, 외형 자르기는 P를 사각 기둥으로 남긴다.
+    #      H 영역(P 등 안쪽 면 제외)을 H 높이까지 깎아 P 모양대로 솟게 한다.
+    def sil_top_at(x, u):
+        zs, poly = [], x[2].poly
+        for i in range(len(poly)):
+            a, b = poly[i], poly[(i + 1) % len(poly)]
+            if (a[0] - u) * (b[0] - u) > 0 or abs(a[0] - b[0]) < 1e-9:
+                continue
+            zs.append(a[1] + (u - a[0]) / (b[0] - a[0]) * (b[1] - a[1]))
+        return max(zs) if zs else T
+
+    def level_of(f):
+        p = _inner_point(f)
+        if p is None:
+            return T
+        return min([T] + [sil_top_at(x, _u_of(x[0], p)) for x in sil])
+
+    raised = []                               # (face H, 깎을 깊이)
+    for H in faces:
+        if H.side != "top" or not (H.is_main or H.depth == 0 or H.depth is None) or not sil:
+            continue
+        lv = _r(level_of(H))
+        if not lv < T - 0.05:
+            continue
+        kids = [P for P in faces if P.side == "top" and P is not H and top.host_of.get(P.comp) is H and not lowered(P)]
+        if not kids:
+            continue
+        raised.append((H, _r(T - lv)))
+        assumptions.append(f"{'본체' if H.is_main else H.label()} 윗면을 {lv:g}로 낮추고 {', '.join(P.label() for P in kids)}은 솟게 했습니다(외형).")
+        for P in kids:
+            if P.depth is None:
+                P.depth, P.source = 0.0, "외형으로 보아 솟은 부분"
+
+    # ---- 리브·턱 짝짓기: 옆 투상도 외형 안의 면 S가 평면도 면 P와 같은 폭을 차지하고, P가 그 투상도 외형 때문에 낮아졌으면
+    #      S 모양은 P의 범위에만 있다(리브). 외형으로 자른 본체에서 P 범위 밖의 S 부분을 깎아 낸다.
+    ribs = []                                 # (side, reg, S, from, to, span)
+
+    def span_of(poly, k):
+        v = [p[k] for p in poly]
+        return min(v), max(v)
+
+    for x in sil:
+        side, reg, _ = x
+        ax = 0 if side == "front" else 1
+        rc = {c for c, _ in reg.roots}
+        for S in reg.faces:
+            if S.kind == "원" or S.side_pocket or S.comp not in rc:
+                continue
+            u0, u1 = span_of(S.cycle.poly, 0)
+            if side == "left":
+                u0, u1 = D - u1, D - u0
+            if u0 < 0.05 and u1 > (W if side == "front" else D) - 0.05:
+                continue                      # 끝에서 끝까지 걸친 면(몸통)은 리브가 아님
+            cands = [P for P in faces if P.side == "top" and not P.is_main and P.kind != "원" and P.depth is None
+                     and _num_close(span_of(P.cycle.poly, ax)[0], u0, 0.1) and _num_close(span_of(P.cycle.poly, ax)[1], u1, 0.1)
+                     and lowered_by(P, x)]
+            span = D if ax == 0 else W
+            for P in cands:
+                o0, o1 = span_of(P.cycle.poly, 1 - ax)
+                if o0 < 0.05 and o1 > span - 0.05:
+                    continue                  # 끝에서 끝까지면 외형 자르기로 이미 맞음
+                P.depth, P.source = 0.0, f"리브 윗면({VIEW_KO[side]} 면과 짝)"
+                ribs.append((side, reg, S, o0, o1, span))
+
+    # ---- 옆면·뒷면 형상 깊이: 평면도 숨은선(벽 두 줄 + 바닥 줄)으로 잰다
+    plan_hid = [e for e in place(plan, hid) if e.kind == "line"] if hid else []
+
+    def side_span(f):
+        if f.kind == "원":
+            return f.center[0] - f.dia / 2, f.center[0] + f.dia / 2
+        xs = [p[0] for p in f.cycle.poly]
+        return min(xs), max(xs)
+
+    def plan_depth(f):
+        if not plan_hid or f.side not in ("front", "back", "right", "left"):
+            return None
+        a0, a1 = side_span(f)
+        along_x = f.side in ("front", "back")
+        ent = {"front": 0.0, "back": D, "right": W, "left": 0.0}[f.side]
+        dr = {"front": 1, "back": -1, "right": -1, "left": 1}[f.side]
+
+        def P(e):
+            return [(p[0], p[1]) if along_x else (p[1], p[0]) for p in (e.p, e.q)]
+
+        def across(e):
+            p, q = P(e)
+            return abs(p[1] - q[1]) < 1e-3 and min(p[0], q[0]) <= a0 + 0.05 and max(p[0], q[0]) >= a1 - 0.05
+
+        def wall_at(xx, c):
+            for e in plan_hid:
+                p, q = P(e)
+                if (abs(p[0] - q[0]) < 1e-3 and abs(p[0] - xx) < 0.05 and min(p[1], q[1]) <= min(ent, c) + 0.05
+                        and max(p[1], q[1]) >= max(ent, c) - 0.05):
+                    return True
+            return False
+
+        best = None
+        for e in plan_hid:
+            if not across(e):
+                continue
+            c = P(e)[0][1]
+            d = _r((c - ent) * dr)
+            if d <= 0.05:
+                continue
+            if wall_at(a0, c) and wall_at(a1, c) and (best is None or d < best):
+                best = d
+        return best
+
+    for f in [f for f in faces if f.side not in ("top", "bottom")] + back_faces:
+        if f.depth is not None:
+            continue
+        d = plan_depth(f)
+        if d is None:
+            continue
+        full = D if f.side in ("front", "back") else W
+        f.depth, f.source = (THRU if d >= full - 0.05 else d), "평면도 숨은선"
+        if f in back_faces and not any(x is f for x in faces):
+            faces.append(f)
+
+    # ---- 윗면 형상 깊이(주기가 없을 때): 정면도·우측면도 숨은선(양쪽 벽 + 바닥 선)으로 잰다
+    def hid_l(v):
+        if v is None:
+            return []
+        return [e for it in sheet.hidden if _contains(v.bbox, it.bbox, gap) for e in place(v, it.edges) if e.kind == "line"]
+
+    view_hid = [(hid_l(front), 0, "정면도")]
+    if side_view is not None and side_kind == "right":
+        view_hid.append((hid_l(side_view), 1, "우측면도"))
+
+    def top_depths_in(lines, a0, a1, top_z):
+        """한 투상도에서 [a0,a1] 폭의 형상이 위에서 내려간 깊이 후보들. 다른 형상 선과 겹치면 여러 개일 수 있다."""
+        if not lines:
+            return None
+
+        def vert(xx, lo, hi):
+            return any(abs(w.p[0] - w.q[0]) < 1e-3 and abs(w.p[0] - xx) < 0.05 and min(w.p[1], w.q[1]) <= lo + 0.05
+                       and max(w.p[1], w.q[1]) >= hi - 0.05 for w in lines)
+        out = []
+        for e in lines:
+            if abs(e.p[1] - e.q[1]) > 1e-3:
+                continue
+            y = e.p[1]
+            if y > top_z - 0.05 or y < 0.05:
+                continue
+            if not (min(e.p[0], e.q[0]) <= a0 + 0.05 and max(e.p[0], e.q[0]) >= a1 - 0.05):
+                continue
+            if vert(a0, y, top_z) and vert(a1, y, top_z) and _r(T - y) not in out:
+                out.append(_r(T - y))
+        if vert(a0, 0, top_z) and vert(a1, 0, top_z):
+            out.append(THRU)
+        return out
+
+    def dtxt(d):
+        return "관통" if d == THRU else f"{d:g}"
+
+    for f in faces:
+        if f.depth is not None or f.side != "top" or f.on_outline or f.is_main:
+            continue
+        xs, ys = [p[0] for p in f.cycle.poly], [p[1] for p in f.cycle.poly]
+        if f.kind == "원":
+            span = [(f.center[0] - f.dia / 2, f.center[0] + f.dia / 2), (f.center[1] - f.dia / 2, f.center[1] + f.dia / 2)]
+        else:
+            span = [(min(xs), max(xs)), (min(ys), max(ys))]
+        # 포켓 바닥에서 시작하는 형상은 그 바닥부터 벽을 찾는다(깊이는 윗면부터).
+        # 외형으로 낮아진 면(플랜지 바깥, 브래킷 바닥) 위의 형상은 그 높이에서 시작한다
+        h = top.host_of.get(f.comp)
+        fl = h.depth if h is not None and not h.is_main and h.kind != "원" and h.depth not in (None, THRU) else 0.0
+        start_z = min(T - fl, level_of(h) if h is not None and (h.is_main or h.depth == 0) else T)
+        per = [(top_depths_in(ls, span[ax][0], span[ax][1], start_z), nm) for ls, ax, nm in view_hid]
+        per = [(d, nm) for d, nm in per if d is not None]
+        if not per:
+            continue
+        f.views_looked = True
+        seen = [(d, nm) for d, nm in per if d]
+        if not seen:
+            continue
+        # 모든 투상도에 함께 보이는 깊이(한 투상도에만 선이 있으면 그것)
+        common = [d for d in seen[0][0] if all(d in ds for ds, _ in seen)]
+        if len(common) > 1:
+            common = [d for d in common if d != THRU]
+        if len(common) == 1:
+            f.depth, f.source = common[0], "·".join(nm for _, nm in seen) + " 숨은선"
+        else:
+            opts = []
+            for ds, _ in seen:
+                for d in ds:
+                    if d not in opts:
+                        opts.append(d)
+            warn(f"{f.label()}의 깊이를 투상도 숨은선으로 하나로 정하지 못했습니다("
+                 + ", ".join(f"{nm} {'/'.join(dtxt(d) for d in ds)}" for ds, nm in seen) + "). 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{f.label()}: 투상도마다 깊이가 다르게 보입니다", [("관통" if d == THRU else f"깊이 {d:g}", d) for d in opts])
+    # 깊이를 끝내 모르는 뒤쪽 숨은 원: 만들지 않고 고르게 한다
+    for f in back_faces:
+        if f.depth is None:
+            faces.append(f)
+            warn(f"{VIEW_KO[f.view_side]}의 숨은 원 Ø{f.dia:g}({SIDE_KO[f.side]}쪽에서 뚫은 구멍으로 보임)의 깊이 표시가 없습니다. 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{VIEW_KO[f.view_side]}의 숨은 원 Ø{f.dia:g}: {SIDE_KO[f.side]}쪽에서 뚫은 구멍으로 보이지만 깊이 표시가 없습니다",
+                [("관통", THRU), ("만들지 않음", 0.0)])
+
+    # ---- 남은 것: 가정 또는 경고
+    unk_circles = 0
+    sil_names = "·".join(silhouettes)
+    for f in faces:
+        if f.depth is not None:
+            continue
+        if f.side_pocket:
+            warn(f"{f.label()} 옆면 형상의 깊이를 모릅니다. 포켓이면 '포켓 a×b 깊이 d (앞)' 주기를 넣어 주세요.")
+            ask(f, f"{f.label()}: 옆면 포켓인지, 깊이가 얼마인지 도면에 없습니다", [("깎지 않음", 0.0), ("관통", THRU), ("깊이 직접 넣기", None)])
+        elif f.side != "top":
+            f.depth, f.source = THRU, "가정(깊이 정보 없음, 관통)"
+            warn(f"{f.label()} 구멍의 깊이 정보가 없어 관통으로 처리했습니다.")
+        elif f.kind == "원" and not f.holes and not f.partial and f.views_looked:
+            warn(f"{f.label()}의 깊이 표시가 없고 정면·측면 숨은선에서도 찾지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{f.label()}: 관통인지 막힌 구멍인지 도면에 없습니다", [("관통", THRU), ("깊이 직접 넣기", None), ("만들지 않음", 0.0)])
+        elif f.kind == "원" and not f.holes and not f.partial:
+            f.depth, f.source = THRU, "가정(표시 없는 원=관통)"
+            unk_circles += 1
+        elif f.kind == "원" and sil and not lowered(f):
+            f.depth, f.source = 0.0, "외형으로 보아 깎지 않음"
+        elif f.kind == "원":
+            f.depth, f.source = 0.0, "가정(깊이 정보 없음, 깎지 않음)"
+            warn(f"{f.label()} 둘레(안에 다른 원이 있음)의 깊이를 몰라 깎지 않았습니다. 카운터보어·보스면 주기를 넣어 주세요.")
+        elif f.on_outline and sil and lowered(f):
+            f.depth, f.source = 0.0, f"외형({sil_names})으로 낮아진 면"
+        elif f.on_outline and sil:
+            f.depth, f.source = 0.0, f"외형({sil_names})으로 보아 높이 그대로"
+        elif f.on_outline:
+            f.depth, f.source = 0.0, "가정(깊이 정보 없음, 깎지 않음)"
+            warn(f"바깥 윤곽에 붙은 {f.label()} 영역의 깊이를 몰라 깎지 않았습니다. 단(턱)이면 '단 폭 W 깊이 D' 주기를 넣어 주세요.")
+        elif pocket_depth:
+            f.depth, f.source = pocket_depth, "명령줄 --pocket-depth"
+        else:
+            warn(f"{f.label()} 내부 윤곽의 깊이를 도면(주기·숨은선)에서 찾지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{f.label()}: 창(관통)인지 포켓인지 도면에 없습니다", [("관통(창)", THRU), ("깎지 않음", 0.0), ("깊이 직접 넣기", None)])
+    if unk_circles:
+        assumptions.append(f"깊이 표시가 없는 원 {unk_circles}개를 관통 구멍으로 처리했습니다.")
+    if strict and warnings:
+        raise ConvertError("경고가 있어 중단합니다(--strict): " + " / ".join(warnings))
+
+    # ---- 본체: 평면도 윤곽 기둥을 정면도·측면도 외형으로 자르고, 리브 범위 밖·솟은 부분 둘레를 깎는다
     E = 0.01
-    bases, silhouettes = [], []
+    bases = []
     for comp, oc in top.roots:
         body = _prism(oc, [], top.g, lambda u, v: cq.Vector(u, v, 0), cq.Vector(0, 0, T))
-        for side, view, reg in side_regs:
-            outer = _largest_outer(reg)
-            if outer is None or len(outer.hedges) <= 4:
-                continue                      # 사각형 외형은 잘라도 그대로
+        for side, reg, outer in sil:
             if side == "front":
                 tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(u, -1, v), cq.Vector(0, D + 2, 0))
             elif side == "right":
@@ -584,52 +929,28 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             else:
                 tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(-1, D - u, v), cq.Vector(W + 2, 0, 0))
             body = body.intersect(tool)
-            if VIEW_KO[side] not in silhouettes:
-                silhouettes.append(VIEW_KO[side])
+        for side, reg, S, o0, o1, span in ribs:
+            for a, d in ((-1.0, o0 + 1), (o1, span - o1 + 1)):
+                if d < 1.01:
+                    continue
+                if side == "front":
+                    tool = _prism(S.cycle, [], reg.g, lambda u, v, a=a: cq.Vector(u, a, v), cq.Vector(0, d, 0))
+                elif side == "right":
+                    tool = _prism(S.cycle, [], reg.g, lambda u, v, a=a: cq.Vector(a, u, v), cq.Vector(d, 0, 0))
+                else:
+                    tool = _prism(S.cycle, [], reg.g, lambda u, v, a=a: cq.Vector(a, D - u, v), cq.Vector(d, 0, 0))
+                body = body.cut(tool)
+        for H, dep in raised:
+            if H.comp == comp or top.host_of.get(H.comp) is not None:
+                body = body.cut(_prism(H.cycle, H.holes, top.g, lambda u, v: cq.Vector(u, v, T - dep), cq.Vector(0, 0, dep + 1)))
         for f in faces:                       # 보스: 윗면 위로 원기둥
             if f.boss and f.side == "top" and f.comp != comp and (top.host_of.get(f.comp) is None or top.host_of.get(f.comp).comp == comp):
                 body = body.fuse(cq.Solid.makeCylinder(f.dia / 2, f.boss + E, cq.Vector(f.center[0], f.center[1], T - E)))
         bases.append(body)
 
-    def lowered(f):
-        """외형 자르기로 이미 윗면이 내려간 영역인지."""
-        p = _inner_point(f)
-        return p is not None and not any(b.isInside(cq.Vector(p[0], p[1], T - 0.05)) for b in bases)
-
-    # ---- 남은 것: 가정 또는 경고
-    unk_circles = 0
-    for f in faces:
-        if f.depth is not None:
-            continue
-        if f.side != "top":
-            f.depth, f.source = THRU, "가정(깊이 정보 없음, 관통)"
-            warn(f"{f.label()} 구멍의 깊이 정보가 없어 관통으로 처리했습니다.")
-        elif f.kind == "원" and not f.holes and not f.partial:
-            f.depth, f.source = THRU, "가정(표시 없는 원=관통)"
-            unk_circles += 1
-        elif f.kind == "원" and silhouettes and not lowered(f):
-            f.depth, f.source = 0.0, "외형으로 보아 깎지 않음"
-        elif f.kind == "원":
-            f.depth, f.source = 0.0, "가정(깊이 정보 없음, 깎지 않음)"
-            warn(f"{f.label()} 둘레(안에 다른 원이 있음)의 깊이를 몰라 깎지 않았습니다. 카운터보어·보스면 주기를 넣어 주세요.")
-        elif f.on_outline and silhouettes and lowered(f):
-            f.depth, f.source = 0.0, "외형(" + "·".join(silhouettes) + ")으로 낮아진 면"
-        elif f.on_outline:
-            f.depth, f.source = 0.0, "가정(깊이 정보 없음, 깎지 않음)"
-            warn(f"바깥 윤곽에 붙은 {f.label()} 영역의 깊이를 몰라 깎지 않았습니다. 단(턱)이면 '단 폭 W 깊이 D' 주기를 넣어 주세요.")
-        elif pocket_depth:
-            f.depth, f.source = pocket_depth, "명령줄 --pocket-depth"
-        else:
-            f.depth, f.source = THRU, "가정(관통)"
-            warn(f"{f.label()} 내부 윤곽의 깊이 정보가 없어 관통으로 처리했습니다.")
-    if unk_circles:
-        assumptions.append(f"깊이 표시가 없는 원 {unk_circles}개를 관통 구멍으로 처리했습니다.")
-    if strict and warnings:
-        raise ConvertError("경고가 있어 중단합니다(--strict): " + " / ".join(warnings))
-
     # ---- 3D
     def cut_tool(f):
-        full = {"top": T, "bottom": T, "front": D, "right": W, "left": W}[f.side]
+        full = {"top": T, "bottom": T, "front": D, "back": D, "right": W, "left": W}[f.side]
         thru = f.depth >= full
         d = full + 2 * E if thru else f.depth + E
         if f.side == "top":
@@ -648,6 +969,14 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, z0), cq.Vector(0, 0, d))
         if f.side == "bottom":
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, -E), cq.Vector(0, 0, d))
+        if f.kind == "원" and (f.view_side or f.partial or not f.holes):
+            # 옆면 구멍: 그 면에서 안쪽으로 원기둥. 뒤쪽 구멍은 숨은 원이 보인 투상도 좌표(u = 정면도 x, 측면도 y)
+            u, v = f.center
+            vs = f.view_side or f.side
+            y = D - u if vs == "left" else u          # 측면도 u → 모델 y
+            org, dirv = {"front": (cq.Vector(u, -E, v), cq.Vector(0, 1, 0)), "back": (cq.Vector(u, D + E, v), cq.Vector(0, -1, 0)),
+                         "right": (cq.Vector(W + E, y, v), cq.Vector(-1, 0, 0)), "left": (cq.Vector(-E, y, v), cq.Vector(1, 0, 0))}[f.side]
+            return cq.Solid.makeCylinder(f.dia / 2, d, org, dirv)
         if f.side == "front":
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, -E, v), cq.Vector(0, d, 0))
         if f.side == "right":
@@ -665,7 +994,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         warn("만들어진 솔리드가 유효성 검사를 통과하지 못했습니다.")
 
     bb = shape.BoundingBox()
-    order = {"top": 0, "bottom": 1, "front": 2, "right": 3, "left": 4}
+    order = {"top": 0, "bottom": 1, "front": 2, "right": 3, "left": 4, "back": 5}
     report = {
         "입력": dxf_path.name,
         "투상도": [{"이름": v.name or "?", "크기": [_r(v.w * s), _r(v.h * s)]} for v in views],
@@ -678,6 +1007,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                for f in sorted(faces, key=lambda f: (not f.is_main, order[f.side], f.kind, f.dia, f.size))],
         "가정": assumptions,
         "경고": warnings,
+        "고르기": choices,          # 해석이 둘 이상인 곳: 만들지 않고 남김(웹 CAD 확인 창에서 고름)
         "크기(mm)": [_r(bb.xlen), _r(bb.ylen), _r(bb.zlen)],
         "부피(mm3)": _r(shape.Volume()),
         "건너뛴_객체": sheet.skipped,

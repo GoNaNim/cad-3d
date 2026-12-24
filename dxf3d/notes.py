@@ -18,8 +18,14 @@ import re
 from dataclasses import dataclass
 
 NUM = r"(\d+(?:\.\d+)?)"
-DEPTH_RE = re.compile(r"(?:깊이|DEPTH|DP|DEEP|↧)\s*[:=]?\s*" + NUM, re.I)
+DEPTH_RE = re.compile(r"(?:깊이|DEPTH|DP|DEEP|↧|↓)\s*[:=]?\s*" + NUM, re.I)
 THRU_RE = re.compile(r"관통|THRU|THROUGH", re.I)
+# 개수를 뒤에 쓰는 도면: 'Ø9 4개', 'Ø9 THRU 4 PLCS', 'Ø9 (4)'
+COUNT2_RE = re.compile(r"(\d+)\s*(?:개|EA|PLACES?|PLCS?|군데|HOLES?)(?![A-Za-z])|\(\s*(\d+)\s*\)\s*$", re.I)
+# 가공 면 표시: (뒤쪽)/(뒤) = 그 주기가 붙은 투상도의 반대쪽 면에서, (앞)·(오른쪽)·(왼쪽)·(위) = 그 면
+BACK_RE = re.compile(r"\(\s*뒤\s*쪽?\s*\)|\(\s*REAR\s*\)|\(\s*FAR\s*SIDE\s*\)", re.I)
+AT_RE = [("front", re.compile(r"\(\s*앞\s*쪽?\s*\)|\(\s*FRONT\s*\)", re.I)), ("right", re.compile(r"\(\s*오른\s*쪽\s*\)|\(\s*RIGHT\s*\)", re.I)),
+         ("left", re.compile(r"\(\s*왼\s*쪽\s*\)|\(\s*LEFT\s*\)", re.I)), ("top", re.compile(r"\(\s*위\s*\)|\(\s*TOP\s*\)", re.I))]
 HOLE_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?Ø\s*" + NUM)
 SIZE_RE = re.compile(NUM + r"\s*[×xX*]\s*" + NUM)
 WIDTH_RE = re.compile(r"(?:폭|WIDTH|W)\s*[:=]?\s*" + NUM, re.I)
@@ -49,6 +55,9 @@ class Note:
     pos: tuple = (0.0, 0.0)
     height: float = 0.0  # 보스·섬 높이
     cbore: bool = False
+    back: bool = False   # (뒤쪽): 투상도 반대쪽 면에서
+    at: str | None = None
+    explained: bool = False
 
 
 def parse_thickness(texts):
@@ -84,8 +93,9 @@ def parse_notes(texts, warn):
         depth = None if (thru and not d) else float(d.group(1))
         m = HOLE_RE.search(s)
         if m:
-            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=int(m.group(1) or 0),
-                              cbore=bool(CBORE_RE.search(s))))
+            c2 = COUNT2_RE.search(s[m.end():])
+            cnt = int(m.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0)
+            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=cnt, cbore=bool(CBORE_RE.search(s))))
             continue
         if STEP_RE.search(s) and WIDTH_RE.search(s):
             notes.append(Note("step", s, depth, width=float(WIDTH_RE.search(s).group(1))))
@@ -107,5 +117,7 @@ def parse_notes_at(texts, warn):
         for n in ns:
             n.pos = t.pos
             n.side = "bottom" if BOTTOM_RE.search(n.text) else "top"
+            n.back = bool(BACK_RE.search(n.text))
+            n.at = next((k for k, rx in AT_RE if rx.search(n.text)), None)
         out += ns
     return out
