@@ -298,6 +298,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         bottom_faces = list(bottom.faces)
         for comp, oc in bottom.roots:
             f = Face(len(bottom_faces), oc, comp, bottom.g, "bottom", plan)
+            f.is_outline = True
             _classify(f)
             if not any(_same_cycle(f, b) for b in bottom.faces):
                 bottom_faces.append(f)
@@ -332,6 +333,10 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 hits.append(f)
             elif n.kind == "step" and f.side == "top" and f.on_outline and _num_close(f.size[0], n.width):
                 hits.append(f)
+        # 숨은선 묶음 바깥 윤곽이 맞으면 같은 묶음의 잘게 나뉜 조각은 뺀다
+        outl = [f for f in hits if getattr(f, "is_outline", False)]
+        if outl:
+            hits = [f for f in hits if getattr(f, "is_outline", False) or not any(o.g is f.g and o.comp == f.comp for o in outl)]
         sides = {f.side for f in hits}
         if len(sides) > 1:
             near = min(sides, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in hits if f.side == sd))

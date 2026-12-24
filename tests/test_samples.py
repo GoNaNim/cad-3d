@@ -61,6 +61,7 @@ def test_sheet_side_bottom(tmp_path):
     assert r["부피(mm3)"] == pytest.approx(100 * 60 * 40 - removed, abs=0.01)
     sides = {f["형상"]: f["깊이"] for f in r["형상"]}
     assert sides["원 Ø10 (앞)"] == 25 and sides["원 Ø6 (오른쪽)"] == 15
+    assert sum("(아래)" in f["형상"] for f in r["형상"]) == 1
     assert r["경고"] == []
 
 
