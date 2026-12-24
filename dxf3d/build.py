@@ -50,6 +50,13 @@ class Face:
     is_main: bool = False
     depth: float | None = None      # 0=안 깎음, THRU=관통
     source: str = ""
+    center: tuple = (0.0, 0.0)
+    partial: bool = False           # 다른 형상에 일부가 잘린 원
+    boss: float = 0.0               # 윗면 위로 솟은 높이
+    island_h: float | None = None   # 포켓 바닥에서 솟은 높이
+    csk: bool = False
+    entry: float = 0.0              # 보스 안 구멍: 보스 윗면에서 시작
+    from_note: bool = False
 
     @property
     def area(self):
@@ -78,27 +85,67 @@ def _r(x):
     return round(x, 3)
 
 
+def _same_circle(a, b):
+    return math.dist(a.c, b.c) < 1e-3 * max(1.0, a.r) and abs(a.r - b.r) < 1e-3 * max(1.0, a.r)
+
+
+def _merged_runs(f):
+    """고리의 에지를 '같은 직선'·'같은 원'끼리 이어 붙인다(다른 선과 만나 잘게 쪼개진 경우)."""
+    es = [f.g.edges[ei][2] for ei, _ in f.cycle.hedges]
+
+    def same(x, y):
+        if x.kind != y.kind:
+            return False
+        if x.kind == "arc":
+            return _same_circle(x, y)
+        t1, t2 = x.tangent(0), y.tangent(0)
+        if abs(t1[0] * t2[1] - t1[1] * t2[0]) > 1e-6:
+            return False
+        d = (y.p[0] - x.p[0], y.p[1] - x.p[1])
+        return abs(d[0] * t1[1] - d[1] * t1[0]) < 1e-4
+
+    runs = []
+    for e in es:
+        if runs and same(runs[-1][0], e):
+            runs[-1].append(e)
+        else:
+            runs.append([e])
+    if len(runs) > 1 and same(runs[0][0], runs[-1][0]):
+        runs[0] = runs.pop() + runs[0]
+    return [{"kind": r[0].kind, "e": r[0], "len": sum(x.length for x in r),
+             "sweep": sum(x.a1 - x.a0 for x in r) if r[0].kind == "arc" else 0.0} for r in runs]
+
+
 def _classify(f):
     g = f.g
     es = f.cycle.edges(g)
     bbs = [e.bbox() for e in es]
     bw = max(b[2] for b in bbs) - min(b[0] for b in bbs)
     bh = max(b[3] for b in bbs) - min(b[1] for b in bbs)
-    arcs = [e for e in es if e.kind == "arc"]
-    lines = [e for e in es if e.kind == "line"]
     layers = [e.layer for e in es]
     f.layer = max(set(layers), key=layers.count)
-    if arcs and not lines and all(math.dist(a.c, arcs[0].c) < 1e-6 and abs(a.r - arcs[0].r) < 1e-6 for a in arcs):
-        f.kind, f.dia = "원", _r(2 * arcs[0].r)
+    runs = _merged_runs(f)
+    arcs = [r for r in runs if r["kind"] == "arc"]
+    lines = [r for r in runs if r["kind"] == "line"]
+    if len(arcs) == 1 and not lines:
+        f.kind, f.dia, f.center = "원", _r(2 * arcs[0]["e"].r), arcs[0]["e"].c
         f.size = (f.dia, f.dia)
         return
-    if len(lines) == 2 and len(arcs) == 2 and abs(arcs[0].r - arcs[1].r) < 1e-6:
-        f.kind = "장공"
-    elif len(lines) == 4 and not arcs and _is_rect(f.cycle.poly):
-        f.kind = "사각"
-        L = sorted({_r(e.length) for e in lines})
-        f.size = (L[0], L[-1])
+    # 원 일부가 다른 형상과 겹쳐 잘린 경우(반 바퀴보다 크게 남은 원): 구멍 주기와 맞출 수 있게 원으로 본다
+    big = [r for r in arcs if r["sweep"] > math.pi + 0.1]
+    if len(big) == 1:
+        f.kind, f.partial, f.dia, f.center = "원", True, _r(2 * big[0]["e"].r), big[0]["e"].c
+        f.size = (f.dia, f.dia)
         return
+    if len(lines) == 2 and len(arcs) == 2 and abs(arcs[0]["e"].r - arcs[1]["e"].r) < 1e-3:
+        f.kind = "장공"
+    elif len(lines) == 4 and not arcs:
+        L = sorted(_r(r["len"]) for r in lines)
+        if (abs(L[0] - L[1]) < 1e-3 and abs(L[2] - L[3]) < 1e-3 and
+                abs(math.hypot(L[0], L[2]) - math.hypot(bw, bh)) < 1e-2 * max(1, L[2])) or _is_rect(f.cycle.poly):
+            f.kind = "사각"
+            f.size = (L[0], L[3])
+            return
     f.size = tuple(sorted((_r(bw), _r(bh))))
 
 
@@ -211,6 +258,86 @@ def _largest_outer(reg):
     return max(reg.roots, key=lambda r: abs(r[1].area))[1]
 
 
+def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn):
+    """같은 지름·다른 깊이 구멍 주기를 원마다 정면·측면 숨은선으로 가른다."""
+    def hid_in(v):
+        if v is None:
+            return []
+        return [e for it in sheet.hidden if _contains(v.bbox, it.bbox, gap) for e in place(v, it.edges) if e.kind == "line"]
+
+    views2 = [(hid_in(front), 0)]
+    if side_view is not None and side_kind == "right":
+        views2.append((hid_in(side_view), 1))
+
+    def seen_depth(lines, u, r, d):
+        # 바닥 원 모서리(높이 T-d 가로 숨은선이 u-r..u+r 덮음) 또는 양쪽 벽 세로 숨은선 아래 끝
+        y = T - d
+        if any(abs(e.p[1] - e.q[1]) < 1e-3 and _num_close(e.p[1], y) and min(e.p[0], e.q[0]) <= u - r + 0.05
+               and max(e.p[0], e.q[0]) >= u + r - 0.05 for e in lines):
+            return True
+
+        def wall(x, ok):
+            return any(abs(e.p[0] - e.q[0]) < 1e-3 and abs(e.p[0] - x) < 0.05 and ok(min(e.p[1], e.q[1])) for e in lines)
+        if _num_close(d, T):
+            return wall(u - r, lambda lo: lo < 0.05) and wall(u + r, lambda lo: lo < 0.05)
+        return wall(u - r, lambda lo: _num_close(lo, y)) and wall(u + r, lambda lo: _num_close(lo, y))
+
+    circles = []
+    for _, hs in amb:
+        for f in hs:
+            if f not in circles:
+                circles.append(f)
+    cand = {}
+    for f in circles:
+        fl = floor_of(top.host_of.get(f.comp))
+        vs = [(ls, ax) for ls, ax in views2 if ls]
+        c = []
+        for n, hs in amb:
+            if f not in hs:
+                continue
+            want = T if n.depth is None else _r(fl + n.depth)
+            if vs and all(seen_depth(ls, f.center[ax], f.dia / 2, want) for ls, ax in vs):
+                c.append((n, hs))
+        cand[id(f)] = c
+    used = set()
+    for n, _ in amb:
+        n.matched = 0
+
+    def give(f, n):
+        used.add(id(f))
+        n.matched += 1
+        f.depth = THRU if n.depth is None else n.depth
+        f.source, f.from_note = f"주기 '{n.text}' (숨은선 깊이로 가림)", True
+
+    def room(n):
+        return (n.count or math.inf) - n.matched
+
+    changed = True
+    while changed:
+        changed = False
+        for f in circles:
+            if id(f) in used:
+                continue
+            c = [x for x in cand[id(f)] if room(x[0]) > 0]
+            if len(c) == 1:
+                give(f, c[0][0])
+                changed = True
+        # 주기 하나에만 자리가 남았고 남은 원 수가 그 자리 수와 같으면 모두 그 주기
+        open_ = [x for x in amb if room(x[0]) > 0]
+        rest = [f for f in circles if id(f) not in used]
+        if not changed and len(open_) == 1 and rest and len(rest) == room(open_[0][0]) and all(f in open_[0][1] for f in rest):
+            for f in rest:
+                give(f, open_[0][0])
+            changed = True
+    for n, _ in amb:
+        if n.count and n.count != n.matched:
+            warn(f"주기 '{n.text}'는 {n.count}개인데 같은 지름의 다른 깊이 구멍과 숨은선으로 가른 결과 {n.matched}개입니다. 확인해 주세요.")
+    for f in circles:
+        if id(f) not in used:
+            names = ", ".join(f"'{n.text}'" for n, hs in amb if f in hs)
+            warn(f"{f.label()}은 같은 지름 주기가 여럿({names})이라 깊이를 가리지 못했습니다.")
+
+
 def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05, scale=None,
             ignore=None, formats=("step", "stl"), strict=False):
     dxf_path = Path(dxf_path)
@@ -318,21 +445,35 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             f.depth, f.source = 0.0, f"섬(포켓 {h.label()} 안에 남김)"
 
     # ---- 깊이: 주기 문자 (여러 투상도에 맞으면 주기와 가장 가까운 투상도)
+    # 보스·섬·접시처럼 뜻이 좁은 주기를 먼저 대고, 그다음 구멍·포켓 주기를 댄다
     notes = parse_notes_at(texts, warn)
-    for n in notes:
+    rank = {"boss": 0, "island": 0, "csk": 1, "hole": 2, "rect": 3, "slot": 3, "step": 4}
+    notes.sort(key=lambda n: rank[n.kind])
+
+    def host_top(f):
+        return top.host_of.get(f.comp) if f.side == "top" else None
+
+    def size_hit(f, sz):
+        return len(f.size) == 2 and _num_close(f.size[0], sz[0]) and _num_close(f.size[1], sz[1])
+
+    def hits_of(n):
         pool = bottom_faces if n.side == "bottom" else [f for f in faces if not f.is_main]
         hits = []
         for f in pool:
-            if n.kind == "hole" and f.kind == "원" and _num_close(f.dia, n.dia):
+            if n.kind in ("hole", "boss", "island", "csk") and f.kind == "원" and _num_close(f.dia, n.dia):
                 hits.append(f)
-            elif n.kind == "rect" and f.kind in ("사각", "기타") and len(f.size) == 2 and \
-                    _num_close(f.size[0], n.size[0]) and _num_close(f.size[1], n.size[1]):
-                hits.append(f)
-            elif n.kind == "slot" and f.kind == "장공" and _num_close(f.size[0], n.size[0]) and \
-                    _num_close(f.size[1], n.size[1]):
+            elif n.kind in ("rect", "slot") and f.kind != "원" and size_hit(f, n.size):
                 hits.append(f)
             elif n.kind == "step" and f.side == "top" and f.on_outline and _num_close(f.size[0], n.width):
                 hits.append(f)
+        # 보스는 윗면 위에 솟고, 섬은 포켓 바닥에 남는다: 둘러싼 면으로 가린다
+        if n.kind == "boss":
+            hits = [f for f in hits if f.side == "top" and (host_top(f) is None or host_top(f).is_main)]
+        if n.kind == "island":
+            hits = [f for f in hits if f.side == "top" and host_top(f) is not None and not host_top(f).is_main
+                    and host_top(f).kind != "원"]
+        if n.kind in ("hole", "csk"):          # 이미 보스·섬으로 정해진 원은 빼기
+            hits = [f for f in hits if not (f.boss or f.island_h is not None)]
         # 숨은선 묶음 바깥 윤곽이 맞으면 같은 묶음의 잘게 나뉜 조각은 뺀다
         outl = [f for f in hits if getattr(f, "is_outline", False)]
         if outl:
@@ -341,21 +482,91 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if len(sides) > 1:
             near = min(sides, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in hits if f.side == sd))
             hits = [f for f in hits if f.side == near]
+        return hits
+
+    # 같은 지름에 깊이가 다른 구멍 주기가 같은 원들에 걸리면, 원마다 어느 주기인지 정면·측면 숨은선으로 가른다
+    def depth_key(n):
+        return "T" if n.depth is None else n.depth
+
+    def conflict(n, hits):
+        return n.kind == "hole" and any(
+            m is not n and m.kind == "hole" and _num_close(m.dia, n.dia) and depth_key(m) != depth_key(n) and
+            any(f in hits and f.side == "top" for f in hits_of(m)) for m in notes)
+
+    amb = []
+    for n in notes:
+        hits = hits_of(n)
+        if conflict(n, hits):
+            amb.append((n, [f for f in hits if f.side == "top"]))
+            hits = [f for f in hits if f.side != "top"]
+            if not hits:
+                continue
         n.matched = len(hits)
         if not hits:
             where = "평면도 숨은선" if n.side == "bottom" else "투상도"
             warn(f"주기 '{n.text}'에 맞는 형상을 {where}에서 찾지 못했습니다.")
-        if n.kind == "hole" and n.count and hits and n.count != len(hits):
+        if n.count and hits and n.count != len(hits):
             warn(f"주기 '{n.text}'는 {n.count}개인데 도면에서 맞는 Ø{n.dia:g} 원은 {len(hits)}개입니다.")
-        d = THRU if n.depth is None else n.depth
         for f in hits:
+            if n.kind == "boss":
+                f.depth, f.boss, f.source = 0.0, n.height, f"주기 '{n.text}'"
+                continue
+            if n.kind == "island":
+                f.island_h, f.source = n.height, f"주기 '{n.text}'"
+                continue
+            if n.kind == "csk":
+                # 접시 자리 깊이(90°): (접시 지름 − 안쪽 구멍 지름)/2. 안쪽 구멍은 따로 구멍 주기로 정한다
+                inner = next((x for x in faces if x is not f and x.kind == "원" and x.g is f.g and x.dia < f.dia
+                              and math.dist(x.center, f.center) < 1e-3), None)
+                f.csk, f.depth, f.source = True, _r((f.dia - (inner.dia if inner else 0)) / 2), f"주기 '{n.text}'"
+                if inner is None:
+                    warn(f"접시 {f.label()} 안쪽 구멍을 찾지 못했습니다.")
+                continue
+            d = THRU if n.depth is None else n.depth
             if f.depth is not None and f.source.startswith("주기") and f.depth != d:
                 warn(f"{f.label()}에 서로 다른 깊이 주기가 겹칩니다: {f.source} / '{n.text}'")
                 continue
             if f.depth is None:
-                f.depth, f.source = d, f"주기 '{n.text}'"
+                f.depth, f.source, f.from_note = d, f"주기 '{n.text}'", True
             if f.side == "bottom" and f not in faces:
                 faces.append(f)
+
+    # 두께: 정면도 높이에 위로 솟은 보스가 들어 있으면 뺀다
+    boss_max = max([f.boss for f in faces if f.boss] or [0.0])
+    if boss_max and t_src == "정면도 높이":
+        T, t_src = _r(T - boss_max), f"정면도 높이 − 보스 {boss_max:g}"
+
+    def floor_of(h):
+        if h is None or h.is_main or h.kind == "원" or h.depth is None or h.depth == THRU:
+            return 0.0
+        return h.depth
+
+    if amb:
+        _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn)
+
+    # 깊이는 형상이 시작하는 면에서 잰다: 포켓·단 바닥에 있는 구멍·2단 포켓은 바닥 깊이를 더한다
+    # (카운터보어 안쪽 구멍처럼 원 안의 원은 윗면 기준 그대로)
+    for f in sorted(faces, key=lambda f: -f.area):
+        h = host_top(f)
+        if h is not None and h.boss:          # 보스 안에 있는 구멍은 보스 윗면에서 시작
+            f.entry = h.boss
+            f.source += " (보스 윗면에서)"
+        if f.island_h is not None:
+            fl = floor_of(h)
+            if not fl > 0:
+                warn(f"섬 {f.label()}이 들어 있는 포켓의 깊이를 몰라 깎지 않았습니다.")
+                f.depth = 0.0
+            elif f.island_h >= fl:
+                f.depth = 0.0
+            else:
+                f.depth = _r(fl - f.island_h)
+                f.source += f" → 위에서 {f.depth:g}"
+            continue
+        if f.from_note and f.depth != THRU:
+            fl = floor_of(h)
+            if fl > 0:
+                f.depth = _r(fl + f.depth)
+                f.source += f" (바닥 {fl:g}에서)"
 
     # ---- 정면도·측면도 외형으로 본체 자르기 (깊이 가정 전에 해 둬야 단을 알아본다)
     E = 0.01
@@ -375,6 +586,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             body = body.intersect(tool)
             if VIEW_KO[side] not in silhouettes:
                 silhouettes.append(VIEW_KO[side])
+        for f in faces:                       # 보스: 윗면 위로 원기둥
+            if f.boss and f.side == "top" and f.comp != comp and (top.host_of.get(f.comp) is None or top.host_of.get(f.comp).comp == comp):
+                body = body.fuse(cq.Solid.makeCylinder(f.dia / 2, f.boss + E, cq.Vector(f.center[0], f.center[1], T - E)))
         bases.append(body)
 
     def lowered(f):
@@ -390,9 +604,14 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if f.side != "top":
             f.depth, f.source = THRU, "가정(깊이 정보 없음, 관통)"
             warn(f"{f.label()} 구멍의 깊이 정보가 없어 관통으로 처리했습니다.")
-        elif f.kind == "원":
+        elif f.kind == "원" and not f.holes and not f.partial:
             f.depth, f.source = THRU, "가정(표시 없는 원=관통)"
             unk_circles += 1
+        elif f.kind == "원" and silhouettes and not lowered(f):
+            f.depth, f.source = 0.0, "외형으로 보아 깎지 않음"
+        elif f.kind == "원":
+            f.depth, f.source = 0.0, "가정(깊이 정보 없음, 깎지 않음)"
+            warn(f"{f.label()} 둘레(안에 다른 원이 있음)의 깊이를 몰라 깎지 않았습니다. 카운터보어·보스면 주기를 넣어 주세요.")
         elif f.on_outline and silhouettes and lowered(f):
             f.depth, f.source = 0.0, "외형(" + "·".join(silhouettes) + ")으로 낮아진 면"
         elif f.on_outline:
@@ -414,7 +633,18 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         thru = f.depth >= full
         d = full + 2 * E if thru else f.depth + E
         if f.side == "top":
-            z0 = -E if thru else T - f.depth
+            top_z = T + (boss_max if thru else f.entry)
+            if thru:
+                d = top_z + 2 * E
+            z0 = -E if thru else top_z - f.depth
+            if f.csk:                         # 90° 접시: 원뿔
+                inner = next((x for x in faces if x is not f and x.kind == "원" and x.g is f.g and x.dia < f.dia
+                              and math.dist(x.center, f.center) < 1e-3), None)
+                r0 = inner.dia / 2 if inner else 0.0
+                h = f.dia / 2 - r0
+                return cq.Solid.makeCone(r0, f.dia / 2 + E, h + E, cq.Vector(f.center[0], f.center[1], top_z - h), cq.Vector(0, 0, 1))
+            if f.kind == "원" and (f.partial or not f.holes):   # 원은 잘린 조각이 아니라 온 원으로 깎는다
+                return cq.Solid.makeCylinder(f.dia / 2, d, cq.Vector(f.center[0], f.center[1], z0))
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, z0), cq.Vector(0, 0, d))
         if f.side == "bottom":
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, -E), cq.Vector(0, 0, d))

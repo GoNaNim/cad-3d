@@ -78,3 +78,21 @@ def test_step_from_side_view_without_note(tmp_path):
     assert "우측면도" in r["외형_자르기"]
     assert r["부피(mm3)"] == pytest.approx(249769.66, abs=0.01)
     assert not any("단(턱)" in w for w in r["경고"])
+
+
+# 웹 CAD(GoNaNim/web-3d-cad)가 그린 도면: 치수 개체, 3면도. 원래 모델 부피 + 막힌 구멍 드릴 끝(파이썬은 평바닥)
+@pytest.mark.parametrize("name, volume, tips", [
+    ("web_mold_plate.dxf", 1002657.27, 346.60),     # 보스·섬·접시·2단 포켓·옆 구멍
+    ("web_flange.dxf", 169564.32, 0.0),             # 허브 = 보스, 가운데 구멍은 보스 위에서 관통
+    ("web_cbore_depths.dxf", 143445.17, 0.0),       # 같은 지름 카운터보어 깊이 4·11을 숨은선으로 가름
+])
+def test_web_drawings(tmp_path, name, volume, tips):
+    r = run("web/" + name, tmp_path)
+    assert r["부피(mm3)"] == pytest.approx(volume + tips, rel=0.002)
+    assert r["경고"] == []
+
+
+def test_web_mold_plate_thickness(tmp_path):
+    r = run("web/web_mold_plate.dxf", tmp_path)
+    assert r["두께"]["값"] == 40 and "보스" in r["두께"]["출처"]
+    assert r["크기(mm)"] == [200, 150, 48]

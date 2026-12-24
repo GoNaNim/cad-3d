@@ -7,6 +7,10 @@
   포켓 20×30 깊이 8, 창 10×15 관통           → 해당 크기 사각 영역
   슬롯 8×48 깊이 5                          → 해당 크기 장공 영역
   단(턱) 폭 20 깊이 10                       → 바깥 윤곽에 붙은 폭 20 영역
+  원형 보스 Ø16 높이 8                       → 윗면 위로 솟은 원기둥(두께는 정면도 높이 − 8)
+  섬 Ø20 높이 10                             → 포켓 바닥에서 10 솟은 원(포켓 안)
+  접시 Ø13.2                                 → 90° 접시 자리(안쪽 구멍은 따로 구멍 주기)
+구멍·포켓 주기 깊이는 그 형상이 시작하는 면(포켓·단 바닥)부터 잰다.
 """
 from __future__ import annotations
 
@@ -24,11 +28,16 @@ SLOT_RE = re.compile(r"슬롯|장공|SLOT", re.I)
 THICK_RE = [re.compile(r"(?:^|[\s,(])[tT]\s*=?\s*" + NUM + r"(?![\d.×xX])"),
             re.compile(r"(?:두께|THK|THICKNESS)\s*[:=]?\s*" + NUM, re.I)]
 BOTTOM_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|BOTTOM|BACK\s*SIDE", re.I)
+HEIGHT_RE = re.compile(r"(?:높이|HEIGHT|H)\s*[:=]?\s*" + NUM, re.I)
+BOSS_RE = re.compile(r"보스|BOSS", re.I)
+ISLAND_RE = re.compile(r"섬|ISLAND", re.I)
+CSK_RE = re.compile(r"접시|카운터\s*싱크|CSK|COUNTERSINK", re.I)
+CBORE_RE = re.compile(r"카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE", re.I)
 
 
 @dataclass
 class Note:
-    kind: str            # 'hole' | 'rect' | 'slot' | 'step'
+    kind: str            # 'hole' | 'rect' | 'slot' | 'step' | 'boss' | 'island' | 'csk'
     text: str
     depth: float | None  # None = 관통
     dia: float = 0.0
@@ -38,6 +47,8 @@ class Note:
     matched: int = 0
     side: str = "top"    # 'top' | 'bottom'
     pos: tuple = (0.0, 0.0)
+    height: float = 0.0  # 보스·섬 높이
+    cbore: bool = False
 
 
 def parse_thickness(texts):
@@ -59,13 +70,22 @@ def parse_notes(texts, warn):
         s = t.text.strip()
         d = DEPTH_RE.search(s)
         thru = THRU_RE.search(s)
+        hm, hole = HEIGHT_RE.search(s), HOLE_RE.search(s)
+        if hm and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
+            notes.append(Note("island" if ISLAND_RE.search(s) else "boss", s, 0.0, dia=float(hole.group(2)),
+                              count=int(hole.group(1) or 0), height=float(hm.group(1))))
+            continue
+        if hole and CSK_RE.search(s) and not d:
+            notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0)))
+            continue
         if not (d or thru):
             continue
         side = "bottom" if BOTTOM_RE.search(s) else "top"
         depth = None if (thru and not d) else float(d.group(1))
         m = HOLE_RE.search(s)
         if m:
-            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=int(m.group(1) or 0)))
+            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=int(m.group(1) or 0),
+                              cbore=bool(CBORE_RE.search(s))))
             continue
         if STEP_RE.search(s) and WIDTH_RE.search(s):
             notes.append(Note("step", s, depth, width=float(WIDTH_RE.search(s).group(1))))

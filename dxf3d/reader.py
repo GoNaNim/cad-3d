@@ -108,6 +108,13 @@ def _is_slanted(e):
     return min(dx, dy) > 0.02 * max(dx, dy)
 
 
+def _text_pos(e):
+    """맞춤(가운데·오른쪽 등)이 있는 TEXT는 맞춤점이 실제 위치다."""
+    if e.dxftype() == "TEXT" and (e.dxf.get("halign", 0) or e.dxf.get("valign", 0)) and e.dxf.hasattr("align_point"):
+        return _xy(e.dxf.align_point)
+    return _xy(e.dxf.insert)
+
+
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
     items, texts, skipped, hidden = [], [], {}, []
@@ -131,9 +138,20 @@ def read_sheet(doc, ignore_patterns):
         layer = e.dxf.get("layer", "0")
         if t in ("TEXT", "MTEXT"):
             raw = e.plain_text() if t == "MTEXT" else e.dxf.text
-            texts.append(Text(decode_text(raw), _xy(e.dxf.insert), layer))
+            texts.append(Text(decode_text(raw), _text_pos(e), layer))
             continue
         if t == "DIMENSION":
+            # 치수 블록(*Dn)이 있으면 그 안의 글자가 화면에 보이는 그대로다
+            try:
+                bt = [x for x in e.virtual_entities() if x.dxftype() in ("TEXT", "MTEXT")]
+            except Exception:
+                bt = []
+            if bt:
+                for x in bt:
+                    raw = x.plain_text() if x.dxftype() == "MTEXT" else x.dxf.text
+                    texts.append(Text(decode_text(raw), _text_pos(x), layer))
+                skip(t, "치수")
+                continue
             txt = e.dxf.get("text", "")
             if txt and txt not in ("<>", " "):
                 texts.append(Text(decode_text(txt), _xy(e.dxf.get("text_midpoint", (0, 0))), layer))
@@ -226,8 +244,10 @@ def split_views(sheet, tol):
     clusters.sort(key=lambda v: _area(v.bbox), reverse=True)
     for c in clusters:
         _slant(c)
+    # (부품 윤곽이 우연히 √2 비율이어도 바깥에 다른 투상도가 있으면 도곽이 아니다)
     frames = [c for c in clusters if _is_paper(c.bbox) and c.slanted_ratio == 0 and
-              sum(1 for d in clusters if d is not c and d.slanted_ratio < 0.3 and _contains(c.bbox, d.bbox)) >= 2]
+              sum(1 for d in clusters if d is not c and d.slanted_ratio < 0.3 and _contains(c.bbox, d.bbox)) >= 2 and
+              all(d is c or _contains(c.bbox, d.bbox, tol) or _contains(d.bbox, c.bbox, tol) for d in clusters)]
     rest = [c for c in clusters if c not in frames]
 
     # 3) 다른 묶음 안에 들어 있는 묶음(구멍 등)은 바깥 묶음에 합치기

@@ -1,0 +1,31 @@
+"""웹 CAD가 뽑은 도면 DXF(scripts/dxf3d-roundtrip.mjs --dump 폴더)를 파이썬 변환기로 읽어 원래 부피와 대조한다.
+
+쓰는 법: python tests/roundtrip_web.py <덤프 폴더>
+원래 부피 + 막힌 구멍 드릴 끝 원뿔 부피(파이썬은 바닥을 평평하게 깎음) = 파이썬 부피 이면 맞음.
+"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dxf3d.build import convert  # noqa: E402
+
+folder = Path(sys.argv[1])
+stat = {"맞음": 0, "틀림(경고)": 0, "틀림(경고없음)": 0, "오류": 0}
+for dxf in sorted(folder.glob("*.dxf")):
+    exp = json.loads(dxf.with_suffix(".json").read_text())
+    want = exp["volume"] + exp["tips"]
+    try:
+        shape, rep = convert(dxf, formats=())
+        v, size = rep["부피(mm3)"], rep["크기(mm)"]
+        ok = abs(v - want) / want < 0.002 and all(abs(a - b) < 0.05 for a, b in zip(size, exp["size"]))
+        k = "맞음" if ok else ("틀림(경고)" if rep["경고"] else "틀림(경고없음)")
+        print(f"{dxf.stem:11} {k}  크기 {exp['size']} → {size}  부피 {want/1000:.2f} → {v/1000:.2f}cm³  경고 {len(rep['경고'])}")
+        if not ok:
+            for w in rep["경고"]:
+                print("      ", w)
+    except Exception as e:  # noqa: BLE001
+        k = "오류"
+        print(f"{dxf.stem:11} 오류 {e}")
+    stat[k] += 1
+print(" · ".join(f"{k} {v}" for k, v in stat.items()))
