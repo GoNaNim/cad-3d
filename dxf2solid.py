@@ -9,7 +9,7 @@ from dxf3d import ConvertError, convert
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DXF 평면도(또는 3면도 도면 시트) → 3D 솔리드(STEP/STL)")
-    ap.add_argument("dxf", nargs="+", help="입력 DXF 파일(여러 개 가능)")
+    ap.add_argument("dxf", nargs="+", help="입력 DXF 또는 선으로 된 PDF 파일(여러 개 가능)")
     ap.add_argument("-t", "--thickness", type=float, help="판 두께(mm). 없으면 레이어명·도면 문자·정면도 높이 순으로 찾음")
     ap.add_argument("-p", "--pocket-depth", type=float, help="깊이 표시가 없는 내부 윤곽(원 제외)을 이 깊이의 포켓으로")
     ap.add_argument("-o", "--out", help="출력 폴더(기본: DXF와 같은 폴더)")
@@ -18,12 +18,14 @@ def main(argv=None):
     ap.add_argument("--format", default="step,stl", help="출력 형식: step,stl")
     ap.add_argument("--no-ignore", action="store_true", help="치수·중심선·숨은선 레이어도 무시하지 않음")
     ap.add_argument("--strict", action="store_true", help="경고가 하나라도 있으면 파일을 만들지 않음")
+    ap.add_argument("--pick", default="", help="도면 전체 물음에서 고르기(보고서 '고르기'의 '키'): 예 scale=dims,dims=written")
     a = ap.parse_args(argv)
     ok = True
     for f in a.dxf:
         try:
             _, rep = convert(f, a.out, a.thickness, a.pocket_depth, a.gap, a.scale,
-                             [] if a.no_ignore else None, tuple(x for x in a.format.split(",") if x), a.strict)
+                             [] if a.no_ignore else None, tuple(x for x in a.format.split(",") if x), a.strict,
+                             dict(kv.split("=", 1) for kv in a.pick.split(",") if "=" in kv))
             if a.out or True:
                 od = Path(a.out or Path(f).parent)
                 (od / (Path(f).stem + "_report.json")).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
