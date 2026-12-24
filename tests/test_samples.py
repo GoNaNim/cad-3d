@@ -50,3 +50,30 @@ def test_strict_stops_on_warning(tmp_path):
     from dxf3d import ConvertError
     with pytest.raises(ConvertError):
         run("messy_lines.dxf", tmp_path, strict=True)
+
+
+def test_sheet_side_bottom(tmp_path):
+    r = run("sheet_side_bottom.dxf", tmp_path)
+    assert r["사용한_투상도"] == ["평면도", "정면도", "우측면도"]
+    assert r["두께"]["값"] == 40
+    removed = (30 * 60 * 15 + 2 * pi * 16 * 40 + pi * 25 * 40      # 어깨, Ø8×2, Ø10 관통
+               + pi * 25 * 25 + pi * 9 * 15 + 30 * 20 * 6)          # 앞 Ø10, 옆 Ø6, 아래 포켓
+    assert r["부피(mm3)"] == pytest.approx(100 * 60 * 40 - removed, abs=0.01)
+    sides = {f["형상"]: f["깊이"] for f in r["형상"]}
+    assert sides["원 Ø10 (앞)"] == 25 and sides["원 Ø6 (오른쪽)"] == 15
+    assert r["경고"] == []
+
+
+def test_step_from_side_view_without_note(tmp_path):
+    """'단' 주기를 지워도 우측면도 외형으로 같은 단이 만들어져야 한다."""
+    import ezdxf
+    doc = ezdxf.readfile(S / "sheet_3view.dxf")
+    for e in list(doc.modelspace().query("TEXT")):
+        if "B2E8" in e.dxf.text or "단(" in e.dxf.text:
+            doc.modelspace().delete_entity(e)
+    f = tmp_path / "no_step_note.dxf"
+    doc.saveas(f)
+    r = convert(f, tmp_path, formats=())[1]
+    assert "우측면도" in r["외형_자르기"]
+    assert r["부피(mm3)"] == pytest.approx(249769.66, abs=0.01)
+    assert not any("단(턱)" in w for w in r["경고"])

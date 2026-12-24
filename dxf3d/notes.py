@@ -36,6 +36,8 @@ class Note:
     size: tuple = ()
     width: float = 0.0
     matched: int = 0
+    side: str = "top"    # 'top' | 'bottom'
+    pos: tuple = (0.0, 0.0)
 
 
 def parse_thickness(texts):
@@ -59,9 +61,7 @@ def parse_notes(texts, warn):
         thru = THRU_RE.search(s)
         if not (d or thru):
             continue
-        if BOTTOM_RE.search(s):
-            warn(f"아래쪽에서 가공하는 지시는 아직 지원하지 않아 건너뜁니다: '{s}'")
-            continue
+        side = "bottom" if BOTTOM_RE.search(s) else "top"
         depth = None if (thru and not d) else float(d.group(1))
         m = HOLE_RE.search(s)
         if m:
@@ -77,3 +77,15 @@ def parse_notes(texts, warn):
             continue
         warn(f"깊이 지시를 읽었지만 어느 형상인지 알 수 없습니다: '{s}'")
     return notes
+
+
+def parse_notes_at(texts, warn):
+    """parse_notes와 같지만 각 주기에 위치·가공 방향을 붙인다."""
+    out = []
+    for t in texts:
+        ns = parse_notes([t], warn)
+        for n in ns:
+            n.pos = t.pos
+            n.side = "bottom" if BOTTOM_RE.search(n.text) else "top"
+        out += ns
+    return out

@@ -65,12 +65,15 @@ class View:
         return self.bbox[3] - self.bbox[1]
 
 
+HIDDEN_LAYER_RE = re.compile(r"^HID|HIDDEN|DASHED|숨은|파선", re.I)
+
+
 @dataclass
 class Sheet:
     items: list
     texts: list
     skipped: dict
-    views: list = field(default_factory=list)
+    hidden: list = field(default_factory=list)      # 숨은선 객체(아래쪽 형상 찾기용)
 
 
 def _xy(p):
@@ -107,7 +110,7 @@ def _is_slanted(e):
 
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
-    items, texts, skipped = [], [], {}
+    items, texts, skipped, hidden = [], [], {}, []
 
     def skip(t, why):
         key = f"{t}({why})"
@@ -136,7 +139,8 @@ def read_sheet(doc, ignore_patterns):
                 texts.append(Text(decode_text(txt), _xy(e.dxf.get("text_midpoint", (0, 0))), layer))
             skip(t, "치수")
             continue
-        if any(r.search(layer) for r in ign):
+        is_hidden = bool(HIDDEN_LAYER_RE.search(layer))
+        if any(r.search(layer) for r in ign) and not is_hidden:
             skip(t, "무시 레이어")
             continue
         edges = []
@@ -171,8 +175,13 @@ def read_sheet(doc, ignore_patterns):
             skip(t, "미지원/무관")
             continue
         if edges:
-            items.append(Item(edges, layer, _bbox_of(edges), all(_is_slanted(x) for x in edges)))
-    return Sheet(items, texts, skipped)
+            it = Item(edges, layer, _bbox_of(edges), all(_is_slanted(x) for x in edges))
+            if is_hidden:
+                hidden.append(it)
+                skip(t, "숨은선")
+            else:
+                items.append(it)
+    return Sheet(items, texts, skipped, hidden)
 
 
 # ---------------------------------------------------------------- 투상도 나누기
@@ -351,3 +360,21 @@ def find_scale(texts, views, warn, cli_scale=None):
             warn(f"표제란 척도 1:{title:g}를 썼지만 치수 숫자로 확인하지 못했습니다.")
         return title, src
     return best, ("치수 대조" if score(best) else "기본 1:1")
+
+
+def pick_side(views, plan, front, first_angle):
+    """정면도 옆의 측면도를 고른다. 반환 (view, 'right'|'left')."""
+    if front is None:
+        return None, ""
+    for v in views:
+        if v.name in ("right", "left"):
+            return v, v.name
+    for v in views:
+        if v in (plan, front) or v.name == "iso" or v.slanted_ratio > 0.3:
+            continue
+        overlap = min(v.bbox[3], front.bbox[3]) - max(v.bbox[1], front.bbox[1])
+        if overlap > 0.8 * min(v.h, front.h) and abs(v.h - front.h) < 0.05 * max(v.h, front.h):
+            on_right = v.bbox[0] > front.bbox[2]
+            # 3각법: 오른쪽에 놓인 것이 우측면도, 1각법: 오른쪽에 놓인 것이 좌측면도
+            return v, ("right" if on_right != first_angle else "left")
+    return None, ""
