@@ -115,12 +115,14 @@ class Edge:
             prev = t
         return out
 
-    def placed(self, ox, oy, s):
-        """(ox, oy)를 원점으로 옮기고 s배 한다."""
+    def placed(self, ox, oy, s, q=0.0):
+        """(ox, oy)를 원점으로 옮기고 s배 한다. q > 0이면 좌표를 q 격자에 맞춘다
+        (용지에 맞춰 줄인 PDF처럼 배율이 흔하지 않아 백만분의 몇씩 어긋난 값을 바로잡음)."""
+        g = (lambda v: round(v / q) * q) if q > 0 else (lambda v: v)
         if self.kind == "line":
-            return Edge.line(((self.p[0] - ox) * s, (self.p[1] - oy) * s),
-                             ((self.q[0] - ox) * s, (self.q[1] - oy) * s), self.layer)
-        return Edge.arc(((self.c[0] - ox) * s, (self.c[1] - oy) * s), self.r * s, self.a0, self.a1, self.layer)
+            return Edge.line((g((self.p[0] - ox) * s), g((self.p[1] - oy) * s)),
+                             (g((self.q[0] - ox) * s), g((self.q[1] - oy) * s)), self.layer)
+        return Edge.arc((g((self.c[0] - ox) * s), g((self.c[1] - oy) * s)), g(self.r * s), self.a0, self.a1, self.layer)
 
     def scaled(self, s):
         if self.kind == "line":

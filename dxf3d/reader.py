@@ -36,6 +36,9 @@ class Text:
     text: str
     pos: tuple
     layer: str
+    h: float = 0.0          # 글 높이(치수 글 ↔ 치수선 짝짓기)
+    rot: float = 0.0        # 글 방향(라디안)
+    aligned: bool = False   # 맞춤점 기준 글(시작점을 모름)
 
 
 @dataclass
@@ -119,7 +122,7 @@ def _text_pos(e):
 
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
-    items, texts, skipped, hidden, dims, arrows = [], [], {}, [], [], []
+    items, texts, skipped, hidden, dims, arrows, anno_lines = [], [], {}, [], [], [], []
     # 선 종류로 가르기: 개체에 직접 붙은 선 종류, 없거나 BYLAYER면 레이어 표의 선 종류
     lt_hid = re.compile(r"HIDDEN|DASHED|^DASH|숨은|파선", re.I)
     lt_cen = re.compile(r"CENTER|CHAIN|DASHDOT|DASH.?DOT|PHANTOM|중심|쇄선", re.I)
@@ -152,7 +155,9 @@ def read_sheet(doc, ignore_patterns):
         layer = e.dxf.get("layer", "0")
         if t in ("TEXT", "MTEXT"):
             raw = e.plain_text() if t == "MTEXT" else e.dxf.text
-            texts.append(Text(decode_text(raw), _text_pos(e), layer))
+            al = t == "TEXT" and bool(e.dxf.get("halign", 0) or e.dxf.get("valign", 0))
+            h = float(e.dxf.get("char_height" if t == "MTEXT" else "height", 0) or 0)
+            texts.append(Text(decode_text(raw), _text_pos(e), layer, h, math.radians(float(e.dxf.get("rotation", 0) or 0)), al))
             continue
         if t == "DIMENSION":
             # 치수 블록(*Dn)이 있으면 그 안의 글자가 화면에 보이는 그대로다
@@ -213,6 +218,11 @@ def read_sheet(doc, ignore_patterns):
             skip(t, "화살표")
             continue
         if any(r.search(layer) for r in ign) and not is_hidden:
+            # 치수 레이어의 직선은 따로 남긴다(치수 개체가 없는 도면·PDF에서 치수 글과 치수선 길이를 견주어 척도를 맞춘다)
+            if t == "LINE" and re.match(r"DIM", layer, re.I):
+                a, b = _xy(e.dxf.start), _xy(e.dxf.end)
+                if math.dist(a, b) > 1:
+                    anno_lines.append((a, b))
             skip(t, "무시 레이어")
             continue
         edges = []
@@ -255,6 +265,7 @@ def read_sheet(doc, ignore_patterns):
                 items.append(it)
     sh = Sheet(items, texts, skipped, hidden, dims)
     sh.arrows = arrows
+    sh.anno_lines = anno_lines
     return sh
 
 
@@ -578,13 +589,42 @@ def find_scale(texts, views, warn, cli_scale=None):
     def score(s):
         return sum(1 for n in nums if any(abs(x * s - n) <= 0.02 * max(1.0, n) for x in extents))
 
+    # 촘촘한 대조(0.3%): 서로 다른 치수 숫자 몇 개가 이 배율로 투상도 크기와 맞는가
+    uniq = list(dict.fromkeys(nums))
+
+    def tight(s):
+        return sum(1 for n in uniq if any(abs(x * s - n) <= max(0.02, 0.003 * n) for x in extents))
+    nice_s = [1, 2, 2.5, 5, 10, 0.5, 0.2, 4, 3, 20, 0.25, 0.4]
+    # 용지에 맞춰 줄여 인쇄한 PDF처럼 배율이 흔한 척도가 아닐 수 있다: 숫자/크기 비를 모두 후보로(3개 이상 맞을 때만 씀)
+    free = []
+    for n in uniq:
+        for x in extents:
+            if n >= 1:
+                k = n / x
+                if not any(abs(f / k - 1) < 0.001 for f in free):
+                    free.append(k)
+    # 가장 큰 투상도 크기(전체 길이)도 그 배율로 어떤 치수 숫자와 맞아야 한다
+    big = max(extents) if extents else 0.0
+
+    def big_ok(k):
+        return any(abs(big * k - n) <= max(0.02, 0.003 * n) for n in uniq)
+    free_best = None
+    for k in free:
+        if 0.05 < k < 50 and tight(k) >= 3 and big_ok(k) and (free_best is None or tight(k) > tight(free_best)):
+            free_best = k
     # 표제란 척도가 없으면 흔한 척도 중 치수 숫자와 가장 많이 맞는 것(같으면 1:1)
     cands = [1.0] if title else [1.0, 2.0, 2.5, 5.0, 10.0, 0.5, 0.2]
     if title:
         cands.append(title)
     best = max(cands, key=lambda s: (score(s), s == title, s == 1.0))
+    # 흔한 척도·표제란 척도보다 더 많은 치수가 촘촘히 맞는 배율이 있으면 그것(흔한 척도에 가까우면 흔한 척도로)
+    if free_best is not None and tight(free_best) > max(tight(best), tight(title) if title else 0):
+        near = next((float(n) for n in nice_s if abs(free_best / n - 1) < 0.003), None)
+        best = near or free_best
+        if not near:
+            warn(f"치수 숫자로 맞춘 배율이 1:{round(best, 4):g}로 흔한 척도가 아닙니다. 용지에 맞춰 줄이거나 늘여 인쇄한 PDF일 수 있습니다. 크기를 확인해 주세요.")
     # 표제란 척도와 치수 숫자가 맞지 않으면 (치수 기준 배율, 출처, 표제란 척도): 어느 쪽을 쓸지는 부르는 쪽이 고르게 한다
-    if title and best != title and score(best) > score(title):
+    if title and best != title and max(score(best), tight(best)) > score(title):
         return best, "치수 대조", title
     if title:
         if nums and score(title) == 0:
