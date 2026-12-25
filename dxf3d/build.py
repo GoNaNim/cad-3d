@@ -17,7 +17,7 @@ import cadquery as cq
 import ezdxf
 
 from .geom2d import build_graph, find_cycles, point_in_poly
-from .notes import COARSE, parse_notes, parse_notes_at, parse_thickness
+from .notes import COARSE, parse_notes, parse_notes_at, parse_thickness, tap_drill_of
 from .dimcheck import can_fix, dim_scale, odd_dims, plan_fix, read_dims
 from .holetable import is_grid_table, read_hole_tables
 from .partinfo import read_part_info
@@ -405,6 +405,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     views = [v for v in views if not is_grid_table(v, sheet.texts)]
     label_views(views, texts, warn)
     plan, front, first_angle = pick_plan_front(views, texts, warn)
+    # 단위: 도면 숫자를 mm로 읽는다. 인치로 적힌 도면이면 크기가 25.4배 어긋나므로 알린다
+    if any(re.match(r"^\s*(?:(?:UNIT|단위)\s*:?\s*)?(?:INCH(?:ES)?|IN\.|인치)\s*$", t.text, re.I) for t in texts):
+        warn("도면 단위가 인치로 적혀 있습니다. 숫자를 mm로 읽었으므로 인치 도면이면 크기가 25.4배 작게 나옵니다. --scale 에 25.4를 곱해 넣어 주세요.")
     if plan is None:
         raise ConvertError("평면도를 찾지 못했습니다.")
     side_view, side_kind = pick_side(views, plan, front, first_angle)
@@ -1079,6 +1082,134 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         elif f.depth != THRU and not f.tap["tap_depth"]:
             f.tap["tap_depth"] = f.depth
             warn(f"탭 {f.tap['size']} ({f.label()})의 나사 깊이가 도면에 없어 기초 구멍 깊이 {f.depth:g}까지 나사로 봤습니다.")
+
+    # ---- 주기 깊이 ↔ 그린 깊이(웹과 같은 규칙): 투상도에 그 형상의 벽(숨은선·외형선)이 그려져 있으면, 벽이 끝나는 높이나
+    #      바닥선 높이 가운데 주기 깊이와 맞는 것이 있어야 한다. 그림이 있는데 맞는 것이 없으면 묻는다(글만 고친 도면)
+    def _cl(a, b):
+        return abs(a - b) <= 0.05
+
+    def ask_drawn(f, drawn):
+        note = f.depth
+        opts = [(f"주기대로 {dtxt(note) if note == THRU else '깊이 ' + dtxt(note)}", note)]
+        opts += [(f"그림대로 {'관통' if d == THRU else '깊이 ' + dtxt(d)}", d) for d in sorted(drawn) if d != note]
+        opts.append(("깊이 직접 넣기", None))
+        warn(f"{f.label()}: {f.source}의 깊이({dtxt(note)})가 투상도에 그린 깊이와 맞지 않습니다. 보고서 '고르기'에서 골라 주세요.")
+        tap = f.tap
+        ask(f, f"{f.label()}: 적힌 깊이와 그린 깊이가 다릅니다", opts)
+        f.tap = tap
+
+    def lines_of(v):
+        return (hid_l(v) + [e for e in place(v, v.edges) if e.kind == "line"]) if v is not None else []
+    vw = [(lines_of(front), 0)]
+    if side_view is not None and side_kind == "right":
+        vw.append((lines_of(side_view), 1))
+
+    def is_v(e):
+        return abs(e.p[0] - e.q[0]) < 1e-3
+
+    def is_h(e):
+        return abs(e.p[1] - e.q[1]) < 1e-3
+
+    def wall_ends(ls, x, top_z):
+        segs = sorted(((min(e.p[1], e.q[1]), max(e.p[1], e.q[1])) for e in ls if is_v(e) and abs(e.p[0] - x) < 0.05), key=lambda g: -g[1])
+        if not any(g[1] >= top_z - 0.05 for g in segs):
+            return None
+        ends = {_r(g[0]) for g in segs}
+        lo = top_z
+        for g in segs:
+            if g[1] >= lo - 0.05:
+                lo = min(lo, g[0])
+        ends.add(_r(lo))
+        return ends
+
+    def noted(f):
+        return f.source.startswith("주기") and not re.search(r"고르기|가정|외형", f.source)
+
+    for f in faces:
+        if (f.side != "top" or f.is_main or f.pending or f.depth in (None, 0) or f.boss or f.island_h or f.csk
+                or f.partial or not noted(f)):
+            continue
+        h = top.host_of.get(f.comp)
+        fl = h.depth if h is not None and not h.is_main and h.kind != "원" and h.depth not in (None, THRU) else 0.0
+        start_z = min(T - fl, level_of(h) if h is not None and (h.is_main or h.depth == 0) else T)
+        xs, ys = [p[0] for p in f.cycle.poly], [p[1] for p in f.cycle.poly]
+        if f.kind == "원":
+            span = [(f.center[0] - f.dia / 2, f.center[0] + f.dia / 2), (f.center[1] - f.dia / 2, f.center[1] + f.dia / 2)]
+        else:
+            span = [(min(xs), max(xs)), (min(ys), max(ys))]
+        want = [0.0] if f.depth == THRU else [_r(T - f.depth), _r(start_z - f.depth), _r(T - fl - f.depth)]
+        looked, ok_any, drawn = 0, False, set()
+        for ls, ax in vw:
+            if not ls:
+                continue
+            a0, a1 = span[ax]
+            walls = [w for w in (wall_ends(ls, a0, start_z), wall_ends(ls, a1, start_z)) if w]
+            if not walls:
+                continue
+            looked += 1
+            floors = {_r(e.p[1]) for e in ls if is_h(e) and 0.05 < e.p[1] < start_z - 0.05
+                      and min(e.p[0], e.q[0]) <= a0 + 0.05 and max(e.p[0], e.q[0]) >= a1 - 0.05}
+
+            def ok(y):
+                return (any(_cl(z, y) for w in walls for z in w) or any(_cl(z, y) for z in floors)
+                        or (y == 0 and any(z < 0.05 for w in walls for z in w)))
+            if any(ok(y) for y in want):
+                ok_any = True
+            for z in walls[0]:
+                if z < start_z - 0.05 and all(any(_cl(u, z) for u in w) for w in walls):
+                    drawn.add(THRU if z < 0.05 else _r(T - z if f.depth == THRU else T - fl - z))
+        if looked and not ok_any:
+            ask_drawn(f, drawn)
+
+    plan_lines = plan_hid + [e for e in place(plan, plan.edges) if e.kind == "line"]
+    for f in faces:
+        if f.side not in ("front", "back", "right", "left") or f.pending or f.depth in (None, 0) or not noted(f):
+            continue
+        along_x = f.side in ("front", "back")
+        ent = {"front": 0.0, "back": D, "right": W, "left": 0.0}[f.side]
+        dr = {"front": 1, "back": -1, "right": -1, "left": 1}[f.side]
+        full = D if along_x else W
+        a0, a1 = side_span(f)
+        ls = [((e.p[0], e.p[1]), (e.q[0], e.q[1])) if along_x else ((e.p[1], e.p[0]), (e.q[1], e.q[0])) for e in plan_lines]
+
+        def wall(x):
+            segs = [tuple(sorted(((min(p[1], q[1]) - ent) * dr, (max(p[1], q[1]) - ent) * dr)))
+                    for p, q in ls if abs(p[0] - q[0]) < 1e-3 and abs(p[0] - x) < 0.05]
+            if not any(g[0] <= 0.05 for g in segs):
+                return None
+            ends = {_r(g[1]) for g in segs}
+            hi = 0.0
+            for g in sorted(segs):
+                if g[0] <= hi + 0.05:
+                    hi = max(hi, g[1])
+            ends.add(_r(hi))
+            return ends
+        walls = [w for w in (wall(a0), wall(a1)) if w]
+        if not walls:
+            continue
+        floors = {_r((p[1] - ent) * dr) for p, q in ls if abs(p[1] - q[1]) < 1e-3 and min(p[0], q[0]) <= a0 + 0.05
+                  and max(p[0], q[0]) >= a1 - 0.05}
+        floors = {d for d in floors if 0.05 < d < full - 0.05}
+        want = full if f.depth == THRU else f.depth
+        if any(_cl(z, want) for w in walls for z in w) or (want < full - 0.05 and any(_cl(z, want) for z in floors)):
+            continue
+        common = [z for z in walls[0] if z > 0.05 and all(any(_cl(u, z) for u in w) for w in walls)]
+        if f.depth == THRU:
+            # 관통: 벽 끝에 형상보다 넓은 면(세운 벽·판의 뒷면 선)이 있으면 그 판을 뚫은 것
+            def back_face(z):
+                return any(abs(p[1] - q[1]) < 1e-3 and _cl((p[1] - ent) * dr, z) and min(p[0], q[0]) <= a0 - 1
+                           and max(p[0], q[0]) >= a1 + 1 for p, q in ls)
+            if any(back_face(z) for z in common):
+                continue
+        ask_drawn(f, {THRU if z >= full - 0.05 else z for z in common})
+
+    # 탭 크기 글과 그린 기초 구멍 지름이 맞는지(M8에 Ø6.8 …). 크게 다르면 글이나 그림 하나가 틀린 것
+    for f in faces:
+        if not f.tap or f.kind != "원" or f.tap.get("note") == "나사 표시(3/4 원호)":
+            continue
+        std = tap_drill_of(f.tap["size"], f.tap["pitch"])
+        if abs(f.dia - std) > max(0.6, 0.1 * std) or f.dia >= float(f.tap["size"][1:]):
+            warn(f"탭 {f.tap['size']} ({f.label()}): 그린 기초 구멍 Ø{f.dia:g}가 이 탭의 보통 기초 구멍 Ø{std:g}와 많이 다릅니다. 탭 크기와 구멍 지름을 확인해 주세요.")
 
     # ---- 남은 것: 가정 또는 경고
     unk_circles = 0

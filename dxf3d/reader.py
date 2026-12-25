@@ -489,7 +489,8 @@ def pick_plan_front(views, texts, warn):
                         pairs.append((lower, upper) if first_angle else (upper, lower))
             # 각법 표시가 없으면 세 번째 투상도(측면도)가 어느 쪽과 나란한지로 가린다:
             # 3각법은 측면도가 아래쪽(정면도) 옆, 1각법은 위쪽(정면도) 옆에 놓인다
-            if pairs and not marked:
+            # 표시가 있어도 배치와 다르면(글만 바뀐 도면) 배치를 따르고 알린다
+            if pairs:
                 p0, p1 = pairs[0]
                 up = p0 if p0.bbox[1] > p1.bbox[3] else p1
                 lo = p1 if up is p0 else p0
@@ -498,9 +499,14 @@ def pick_plan_front(views, texts, warn):
                     return any(v is not up and v is not lo and ov(v, a) < 0 and
                                min(v.bbox[3], a.bbox[3]) - max(v.bbox[1], a.bbox[1]) > 0.8 * min(v.h, a.h) and
                                abs(v.h - a.h) < 0.05 * max(v.h, a.h) for v in ortho)
-                if row_with(up) and not row_with(lo):
-                    first_angle = True
-                    pairs[0] = (lo, up)
+                r_up, r_lo = row_with(up), row_with(lo)
+                by_layout = True if (r_up and not r_lo) else False if (r_lo and not r_up) else None
+                if by_layout is not None and (not marked or by_layout != first_angle):
+                    if marked:
+                        warn(f"도면에 {'1각법' if first_angle else '3각법'}이라 적혀 있지만 투상도 배치는 "
+                             f"{'1각법' if by_layout else '3각법'}입니다. 배치를 따랐습니다. 확인해 주세요.")
+                    first_angle = by_layout
+                    pairs[0] = (lo, up) if by_layout else (up, lo)
             if pairs:
                 plan, front2 = pairs[0]
                 front = front or front2
@@ -508,6 +514,14 @@ def pick_plan_front(views, texts, warn):
             elif ortho:
                 plan = max(ortho, key=lambda v: _area(v.bbox))
                 warn("평면도를 확실히 찾지 못해 가장 큰 그림을 평면도로 썼습니다.")
+    # 이름표로 고른 평면도·정면도의 위아래가 각법 표시와 반대면(3각법은 평면도가 위, 1각법은 아래) 알린다
+    named = any(v.name == "plan" for v in ortho) and any(v.name == "front" for v in ortho)
+    if marked and named:
+        above, below = plan.bbox[1] > front.bbox[3] - 1e-6, plan.bbox[3] < front.bbox[1] + 1e-6
+        if (above and first_angle) or (below and not first_angle):
+            warn(f"도면에 {'1각법' if first_angle else '3각법'}이라 적혀 있지만 평면도가 정면도 {'위' if above else '아래'}에 있어 "
+                 f"배치는 {'3각법' if above else '1각법'}입니다. 이름표대로 읽었습니다. 확인해 주세요.")
+            first_angle = not above
     if plan is not None and front is None:
         cands = [v for v in ortho if v is not plan and
                  min(v.bbox[2], plan.bbox[2]) - max(v.bbox[0], plan.bbox[0]) > 0.8 * min(v.w, plan.w)]
