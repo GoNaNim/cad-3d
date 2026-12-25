@@ -39,3 +39,22 @@ dim = msp.add_linear_dim(base=(0, -10), p1=(0, 0), p2=(120, 0), dxfattribs={"lay
 dim.render()
 doc.saveas(out / "bracket_pocket.dxf")
 print("samples:", sorted(p.name for p in out.glob("*.dxf")))
+
+# 3) 지저분한 도면: 틈·겹침·지나친 선·중복선·T자 접점 + 문자 주기(레이어 규칙 없음)
+doc = ezdxf.new("R2010"); doc.header["$INSUNITS"] = 4; msp = doc.modelspace()
+msp.add_line((0, 0), (60.0, 0)); msp.add_line((55, 0), (100, 0))          # 겹쳐 그린 아랫변
+msp.add_line((100, 0), (100, 62))                                          # 위로 2mm 삐져나온 오른변
+msp.add_line((100, 60), (0.03, 60))                                        # 왼쪽 끝 0.03 틈
+msp.add_line((0, 60), (0, 0)); msp.add_line((0, 60), (0, 0))               # 같은 선 두 번
+msp.add_line((0, 45), (100, 45))                                           # 단 경계(T자 접점)
+msp.add_line((105, 30), (120, 40))                                         # 떠 있는 선(지시선 등)
+for x, y in [(10, 10), (90, 10), (90, 35), (10, 35)]:
+    msp.add_circle((x, y), 4)
+msp.add_lwpolyline([(35, 10), (65, 10), (65, 30), (35, 30)], close=True)  # 포켓 30x20
+msp.add_lwpolyline([(70, 20), (80, 20), (80, 30), (70, 30)], close=True)  # 표시 없는 사각 → 경고
+msp.add_text("t=10", dxfattribs={"insert": (0, -10)})
+msp.add_text("4-%%c8 관통", dxfattribs={"insert": (0, -15)})
+msp.add_text("포켓 30×20 깊이 4", dxfattribs={"insert": (0, -20)})
+msp.add_text("단 폭 15 깊이 3", dxfattribs={"insert": (0, -25)})
+doc.saveas(out / "messy_lines.dxf")
+print("samples:", sorted(p.name for p in out.glob("*.dxf")))
