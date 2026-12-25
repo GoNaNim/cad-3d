@@ -531,6 +531,11 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             side_regs.append((side_kind, side_view, regions(place(side_view, side_view.edges), gap, side_kind, side_view)))
         else:
             warn(f"측면도 크기({side_view.w * s:.1f}×{side_view.h * s:.1f})가 평면도 깊이·두께와 달라 쓰지 않았습니다.")
+    # 쓰는 투상도의 외형이 닫힌 모양으로 읽히지 않으면 그 투상도의 모양(둥근 모서리·단)이 3D에서 빠진다: 알린다
+    for side, view, reg in side_regs:
+        if _largest_outer(reg) is None:
+            warn(f"{VIEW_KO[side]} 외형을 닫힌 모양으로 읽지 못했습니다(선이 겹치거나 엇갈림). 그 투상도에 그린 모양(둥근 모서리·단·턱)은 "
+                 f"3D에 빠졌을 수 있습니다. 모양을 확인해 주세요.")
     # 옆 투상도 안쪽의 닫힌 면: 원 = 옆면 구멍, 그 밖 = 옆면 포켓 후보(깊이는 주기나 평면도 숨은선)
     for side, view, reg in side_regs:
         rc = {c for c, _ in reg.roots}
