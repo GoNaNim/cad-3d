@@ -62,7 +62,7 @@ def _value_of(texts, t):
 
 
 def read_part_info(texts, warn=lambda s: None):
-    fits, len_tols = [], []
+    fits, len_tols, rough = [], [], []
     gentol = name = material = None
 
     def put_fit(kind, d, tol, src):
@@ -93,6 +93,11 @@ def read_part_info(texts, warn=lambda s: None):
             len_tols.append({"value": float(lm.group(1)), "tol": _clean(lm.group(2)) if lm.group(2) else f"{_clean(lm.group(3))}/{_clean(lm.group(4))}", "text": s})
         if GENTOL.search(s) and not gentol:
             gentol = s.strip()
+        # 표면 거칠기(Ra·Rz 값): 가공자가 보게 보고서로 넘긴다
+        for r in re.finditer(r"\b(Ra|Rz)\s*(\d+(?:\.\d+)?)", s):
+            v = f"{r.group(1)} {float(r.group(2)):g}"
+            if v not in rough:
+                rough.append(v)
     for t in texts:
         if GENTOL_LABEL.search(t.text):
             rest = GENTOL_LABEL.sub("", t.text).strip()
@@ -109,4 +114,4 @@ def read_part_info(texts, warn=lambda s: None):
             v = _value_of(texts, t)
             if v:
                 material = v.text.strip()
-    return {"fits": fits, "len_tols": len_tols, "gentol": gentol, "name": name, "material": material}
+    return {"fits": fits, "len_tols": len_tols, "gentol": gentol, "name": name, "material": material, "rough": rough}
