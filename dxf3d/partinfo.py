@@ -112,10 +112,25 @@ def read_part_info(texts, warn=lambda s: None):
         if GENTOL.search(s) and not gentol:
             gentol = s.strip()
         # 표면 거칠기(Ra·Rz 값): 가공자가 보게 보고서로 넘긴다
-        for r in re.finditer(r"\b(Ra|Rz)\s*(\d+(?:\.\d+)?)", s):
-            v = f"{r.group(1)} {float(r.group(2)):g}"
+        r0 = len(rough)
+
+        def add_r(v):
             if v not in rough:
                 rough.append(v)
+        for r in re.finditer(r"\b(Ra|Rz|Ry|Rmax|Rq)\s*[=:]?\s*(\d+(?:\.\d+)?)", s):
+            add_r(f"{r.group(1)} {float(r.group(2)):g}")
+        # √ 뒤 숫자만(ISO 1302에서 값만 적으면 Ra), N 등급(N6 = Ra 0.8, 한 등급마다 두 배), 옛 삼각 기호(▽▽ …)는 그대로
+        for r in re.finditer(r"[√✓]\s*(\d+(?:\.\d+)?)(?![\d.])", s):
+            add_r(f"Ra {float(r.group(1)):g}")
+        ng = re.match(r"^\s*[√✓▽∇]?\s*\(?\s*N(\d{1,2})\s*\)?\s*$", s) or (
+            re.search(r"거칠기|ROUGHNESS|[√✓]", s, re.I) and re.search(r"(?<![A-Za-z])N(\d{1,2})(?![\d.])", s))
+        if ng and 1 <= int(ng.group(1)) <= 12:
+            add_r(f"Ra {float(f'{0.025 * 2 ** (int(ng.group(1)) - 1):.3g}'):g} (N{int(ng.group(1))})")
+        tri = re.fullmatch(r"[\s▽∇]+", s) and re.search(r"([▽∇]{1,4})", s)
+        if tri:
+            add_r(f"{tri.group(1).replace('∇', '▽')} (옛 삼각 기호, 등급표로 확인)")
+        if len(rough) == r0 and re.search(r"거칠기|ROUGHNESS|[√✓▽∇]|\bR[az]\b", s, re.I):
+            warn(f"'{s.strip()}': 표면 거칠기로 보이는데 값을 읽지 못했습니다. 작업 지시서에 넣지 않았으니 거칠기를 확인해 주세요.")
         # 열처리·도금 등: 가공 순서와 처리 뒤 치수 변화를 볼 수 있게 넘긴다(번호 "1." 떼기)
         if TREAT.search(s) and s.strip() not in treat:
             treat.append(re.sub(r"^\d+\s*[.)]\s*", "", s.strip()))

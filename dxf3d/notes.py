@@ -61,6 +61,54 @@ COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "
 TAP_DRILL = {"M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0, "M8": 6.8, "M10": 8.5, "M12": 10.2, "M16": 14.0}
 
 
+# 미터가 아닌 나사: 유니파이(1/4-20 UNC, #10-32 UNF, .250-28 UNF)와 관용 나사(Rc1/4, G1/8, R3/8, PT1/8, NPT 1/4) — 웹 notes.js와 같음
+UNI_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?(#\s*\d{1,2}|\d+\s*/\s*\d+|\d*\.\d+|\d+)\s*(?:\"|''|인치)?\s*-\s*(\d{1,3})\s*(UNC|UNF|UNEF|UNS|UN)(?![A-Za-z])(?:\s*-\s*\d[AB])?", re.I)
+PIPE_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?(?<![A-Za-z])(Rc|Rp|NPTF|NPT|PT|PF|PS|R|G)\s*(\d+\s+\d+\s*/\s*\d+|\d+\s*/\s*\d+|\d+(?:\.\d+)?)(?![\d(])")
+# 관용 나사 바깥지름(mm)·산 수(25.4mm당). BSP는 ISO 228·7, NPT는 ASME B1.20.1
+BSP = {"1/16": (7.723, 28), "1/8": (9.728, 28), "1/4": (13.157, 19), "3/8": (16.662, 19), "1/2": (20.955, 14), "3/4": (26.441, 14), "1": (33.249, 11)}
+NPTT = {"1/16": (7.94, 27), "1/8": (10.29, 27), "1/4": (13.72, 18), "3/8": (17.15, 18), "1/2": (21.34, 14), "3/4": (26.67, 14), "1": (33.4, 11.5)}
+KEY_RE = re.compile(r"키\s*홈|키\s*자리|KEY\s*-?\s*WAY|KEY\s*SEAT", re.I)
+
+
+def _frac(t):
+    return re.sub(r"\s*/\s*", "/", re.sub(r"\s+", " ", t)).strip()
+
+
+def _inch_of(t):
+    t = _frac(t)
+    if t.startswith("#"):
+        return 0.06 + 0.013 * float(t[1:].strip())
+    w, f = t.split(" ") if " " in t else (None, t)
+    v = float(f.split("/")[0]) / float(f.split("/")[1]) if "/" in f else float(f)
+    return (float(w) if w else 0.0) + v
+
+
+def xthread(s):
+    """미터가 아닌 나사 주기 → dict(m, count, size, std, major, pitch, drill_est). 모르면 None."""
+    m = UNI_RE.search(s)
+    if m and not re.search(r"[Ø⌀]\s*$", s[:m.start(2)]):
+        major, tpi = _inch_of(m.group(2)) * 25.4, int(m.group(3))
+        if 1 < major < 160 and 4 <= tpi <= 80:
+            pitch = 25.4 / tpi
+            size = f"{re.sub(r'^#\s*', '#', _frac(m.group(2)))}-{tpi} {m.group(4).upper()}"
+            return {"m": m, "count": int(m.group(1) or 0), "size": size, "std": "유니파이", "major": round(major, 3),
+                    "pitch": round(pitch, 4), "drill_est": round(major - pitch, 2)}
+    m = PIPE_RE.search(s)
+    if m and not re.search(r"[Ø⌀]\s*\d+(?:\.\d+)?\s*$", s[:m.start(3)]):
+        kind, sz = m.group(2).upper(), _frac(m.group(3))
+        if kind in ("R", "G") and "/" not in sz:   # G7 끼워맞춤, R5 반지름과 헷갈리지 않게
+            return None
+        t = (NPTT if kind.startswith("NPT") else BSP).get(sz)
+        if not t:
+            return None
+        pitch = 25.4 / t[1]
+        taper = kind not in ("G", "PF", "RP")
+        std = "NPT 관용(테이퍼)" if kind.startswith("NPT") else "관용 테이퍼" if taper else "관용 평행"
+        return {"m": m, "count": int(m.group(1) or 0), "size": f"{m.group(2)}{sz}", "std": std, "major": t[0], "pitch": round(pitch, 4),
+                "drill_est": round(t[0] - (1.6 if kind.startswith("NPT") else 1.28) * pitch, 2)}
+    return None
+
+
 def tap_drill_of(size, pitch):
     if (not pitch or pitch == COARSE.get(size)) and size in TAP_DRILL:
         return TAP_DRILL[size]
@@ -97,6 +145,10 @@ class Note:
     drill: float | None = None
     drill_depth: float | None = None
     lh: bool = False                  # 왼나사
+    std: str = ""                     # 미터가 아닌 나사(유니파이·관용): 탭 정보로 넘기지 않음
+    major: float = 0.0
+    drill_est: float = 0.0
+    key_depth: float | None = None    # 키홈 지름 방향 깊이
 
 
 def parse_thickness(texts):
@@ -122,6 +174,21 @@ def parse_notes(texts, warn):
         if hm and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
             notes.append(Note("island" if ISLAND_RE.search(s) else "boss", s, 0.0, dia=float(hole.group(2)),
                               count=int(hole.group(1) or 0), height=float(hm.group(1))))
+            continue
+        # 미터가 아닌 나사(유니파이·관용): 탭처럼 구멍에 대되, 탭 정보는 미터 나사만 넘기므로 따로 표시(std)
+        xt = xthread(s)
+        if xt and not DRILL_RE.search(s[:xt["m"].start()]):
+            dm_ = DRILL_RE.search(s)
+            di = dm_.start() if dm_ else -1
+            tap_part, drill_part = (s[:di], s[di:]) if di > xt["m"].start() else (s, "")
+            td, tthru = DEPTH_RE.search(tap_part), bool(THRU_RE.search(tap_part))
+            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), DEPTH_RE.search(drill_part)
+            c2 = COUNT2_RE.search(s[xt["m"].end():])
+            notes.append(Note("tap", s, None if tthru else (float(dd.group(1)) if dd else None),
+                              count=xt["count"] or int((c2 and (c2.group(1) or c2.group(2))) or 0), size=xt["size"], pitch=xt["pitch"],
+                              tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
+                              drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None,
+                              lh=bool(LH_RE.search(s)), std=xt["std"], major=xt["major"], drill_est=xt["drill_est"]))
             continue
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
@@ -150,6 +217,13 @@ def parse_notes(texts, warn):
             ang = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|%%d|도)", s, re.I)
             a = float(ang.group(1)) if ang and 30 < float(ang.group(1)) < 150 else 90.0
             notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0), angle=a))
+            continue
+        # 키홈: '키 홈 폭 8 깊이 3.3', 'KEYWAY 8×3.3'. 깊이는 지름 방향(구멍 둘레에서)이라 판 깊이로 쓰지 않는다
+        if KEY_RE.search(s):
+            w, sz = WIDTH_RE.search(s), SIZE_RE.search(s)
+            width = float(w.group(1)) if w else float(sz.group(1)) if sz else 0.0
+            kd = float(d.group(1)) if d else float(sz.group(2)) if sz else None
+            notes.append(Note("keyway", s, 0.0, width=width, key_depth=kd))
             continue
         if not (d or thru):
             continue
@@ -198,7 +272,7 @@ def parse_notes_at(texts, warn):
     for n in out:
         if n.kind == "tap":
             if n.drill is None:
-                n.drill = tap_drill_of(n.size, n.pitch)
+                n.drill = n.drill_est if n.std else tap_drill_of(n.size, n.pitch)
             if n.through:
                 n.depth = None
     return [x for x in out if x.kind != "used"]
