@@ -260,3 +260,49 @@ def can_fix(sheet, views, roles, lst, s):
     r2 = {k: (copy.deepcopy(v, memo) if hasattr(v, "bbox") else v) for k, v in roles.items()}
     l2 = [{**x, "view": copy.deepcopy(x["view"], memo) if x["view"] is not None else None} for x in lst]
     return plan_fix(sh2, vs, r2, l2, s)
+
+
+def text_dims(texts, lines):
+    """치수 개체가 없는 도면(PDF, 분해한 치수): 숫자 글 하나와 그 바로 밑(또는 위)의 나란한 치수선을 짝지어 [{v, L}].
+    글은 치수선과 나란하고, 치수선에서 글 높이의 2배 안쪽에 있으며, 글이 치수선 길이 범위 안에 놓인다."""
+    out = []
+    for t in texts:
+        m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*$", t.text)
+        h = getattr(t, "h", 0) or 0
+        if not m or not h or getattr(t, "aligned", False):
+            continue
+        v = float(m.group(1))
+        rot = getattr(t, "rot", 0) or 0
+        c, sn = math.cos(rot), math.sin(rot)
+        w = 0.6 * h * len(m.group(1))  # 숫자 글 폭 어림
+        mid = (t.pos[0] + c * w / 2, t.pos[1] + sn * w / 2)
+        best = None
+        for a, b in lines:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(dx, dy)
+            if L < 2:
+                continue
+            ux, uy = dx / L, dy / L
+            if abs(ux * sn - uy * c) > 0.02:  # 글과 나란함
+                continue
+            along = (mid[0] - a[0]) * ux + (mid[1] - a[1]) * uy
+            across = abs(-(mid[0] - a[0]) * uy + (mid[1] - a[1]) * ux)
+            if along < 0 or along > L or across > 2 * h:
+                continue
+            if best is None or across < best[1]:
+                best = (L, across)
+        if best:
+            out.append({"d": {"type": "lin", "text": t.text}, "v": v, "L": best[0]})
+    return out
+
+
+def refine_scale(texts, views, s):
+    """투상도 크기 × s 가 치수 숫자와 0.01% 안에서 맞는 것들의 비(숫자/크기) 가운데값으로 s를 다듬는다.
+    DXF는 그대로(비가 정확히 s), PDF의 백만분의 몇 어긋남만 바로잡는다. 2개 이상 맞을 때만."""
+    nums = {float(m.group(1)) for t in texts if (m := re.match(r"^\s*(\d+(?:\.\d+)?)\s*$", t.text))}
+    ext = [x for v in views if getattr(v, "name", "") != "iso" for x in (v.w, v.h) if x > 1e-6]
+    rs = sorted(n / x for x in ext for n in nums if n >= 5 and abs(x * s / n - 1) < 1e-4)
+    if len(rs) < 2:
+        return s
+    r = rs[len(rs) // 2]
+    return r if abs(r / s - 1) < 1e-4 else s

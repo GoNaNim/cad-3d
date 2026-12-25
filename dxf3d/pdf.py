@@ -321,7 +321,7 @@ def _collect(path_or_bytes, page_no):
 
 
 def _strokes_of(paths):
-    strokes, blobs = [], []
+    strokes, blobs, arrows = [], [], []
     images_fills = 0
     for ctm, lw, dash, stroke, fill, path in paths:
         if not stroke and not fill:
@@ -376,8 +376,17 @@ def _strokes_of(paths):
                 nonlocal sub, images_fills
                 if sub:
                     c = capsule(curves_to_arcs(sub))
+                    ls = [q for q in sub if q["t"] == "L"]
+                    vs = []
+                    for q in ls:
+                        for v in (q["a"], q["b"]):
+                            if not any(dist(u, v) < 1e-3 for u in vs):
+                                vs.append(v)
                     if c:
                         caps.append(c)
+                    elif len(ls) == len(sub) and len(vs) == 3 and max(dist(vs[0], vs[1]), dist(vs[1], vs[2]), dist(vs[0], vs[2])) < 8:
+                        # 칠한 작은 삼각형 = 치수 화살표: SOLID로 넘겨 치수선·보조선을 걷어 내는 데 쓴다(외형과 굵기가 같은 PDF)
+                        arrows.append(vs)
                     else:
                         images_fills += 1
                         ps = [q for s in sub for q in (s["a"], s["b"])]
@@ -402,7 +411,7 @@ def _strokes_of(paths):
         segs = curves_to_arcs(prims)
         if segs:
             strokes.append({"segs": segs, "w": max(0.01, lw * sc * PT), "dash": [d * sc * PT for d in dash]})
-    return strokes, blobs
+    return strokes, blobs, arrows
 
 
 # ---- 조각난 파선·일점 쇄선 되살리기
@@ -861,7 +870,7 @@ def pdf_to_dxf(src, page=1):
     dev, pages, pno = _collect(src, page)
     if pages > 1:
         warnings.append(f"PDF가 {pages}쪽입니다. {pno}쪽만 읽었습니다.")
-    strokes, blobs = _strokes_of(dev.paths)
+    strokes, blobs, arrows = _strokes_of(dev.paths)
     texts = _join_texts(dev.chars)
     images = dev.images
     seg_count = sum(len(s["segs"]) for s in strokes)
@@ -872,7 +881,7 @@ def pdf_to_dxf(src, page=1):
     if images > 0:
         warnings.append(f"PDF에 그림 {images}개가 섞여 있습니다. 그림 안의 선·글은 읽지 못합니다.")
     if not texts:
-        warnings.append("PDF에 글자 정보가 없습니다(글자를 선으로 바꿔 내보낸 PDF). 주기·치수·척도를 읽지 못하니 두께·깊이·척도를 확인해 주세요.")
+        warnings.append("PDF에 글자 정보가 없습니다(글자를 곡선으로 바꿔 내보낸 PDF). 치수·주기·척도를 읽을 수 없어 크기는 용지 1:1로, 깊이는 숨은선으로만 읽었습니다. 척도·두께·깊이를 꼭 확인하고, 되도록 DXF나 글자가 살아 있는 PDF로 다시 받아 주세요.")
 
     for s in strokes:
         s["segs"] = _merge_arcs(s["segs"])
@@ -913,6 +922,9 @@ def pdf_to_dxf(src, page=1):
             else:
                 ent("ARC", layer, [(10, _f6(g["c"][0])), (20, _f6(g["c"][1])), (40, _f6(g["r"])),
                                    (50, _f6(math.degrees(g["a0"]))), (51, _f6(math.degrees(g["a1"])))])
+    for v in arrows:
+        ent("SOLID", "ARROW", [(10, _f6(v[0][0])), (20, _f6(v[0][1])), (11, _f6(v[1][0])), (21, _f6(v[1][1])),
+                               (12, _f6(v[2][0])), (22, _f6(v[2][1])), (13, _f6(v[2][0])), (23, _f6(v[2][1]))])
     for t in texts:
         ent("TEXT", "TEXT", [(10, _f6(t["p"][0])), (20, _f6(t["p"][1])), (40, _f6(t["h"])), (1, _esc(t["s"])),
                              (50, _f6(math.degrees(t["ang"])))])

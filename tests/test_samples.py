@@ -146,3 +146,22 @@ def test_title_en_part_info(tmp_path):
     import ezdxf
     info = read_part_info(read_sheet(ezdxf.readfile(S / "web/hard_title_en.dxf"), DEFAULT_IGNORE).texts)
     assert (info["name"], info["material"], info["gentol"]) == ("RAND3-PLATE", "STS304", "KS B ISO 2768-f")
+
+
+# 업체 PDF처럼 작은 용지에 맞춰 줄여 인쇄한 도면(표제란은 1:1인데 실제 배율은 흔하지 않음):
+# 치수 글과 치수선 길이로 배율을 찾아 '고르기'로 묻고, 치수대로 고르면 원래 크기·부피
+@pytest.mark.parametrize("name, vol", [
+    ("pdf_fit_mold_plate.pdf", 1002657.27 + 346.60),
+    ("pdf_fit_bracket.pdf", 71842.81),
+])
+def test_pdf_fit_to_page(tmp_path, name, vol):
+    r = run("web/" + name, tmp_path, pick={"scale": "dims"})
+    assert r["부피(mm3)"] == pytest.approx(vol, rel=2e-4)
+    assert any(q["키"] == "scale" for q in r["고르기"])
+    with pytest.raises(Exception):
+        run("web/" + name, tmp_path, strict=True)
+
+
+def test_pdf_fit_to_page_asks_first(tmp_path):
+    r = run("web/pdf_fit_bracket.pdf", tmp_path)
+    assert any(q["키"] == "scale" and not q["고름"] for q in r["고르기"])

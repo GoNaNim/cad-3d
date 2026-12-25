@@ -18,7 +18,7 @@ import ezdxf
 
 from .geom2d import build_graph, find_cycles, point_in_poly
 from .notes import COARSE, parse_notes, parse_notes_at, parse_thickness, tap_drill_of
-from .dimcheck import can_fix, dim_scale, odd_dims, plan_fix, read_dims
+from .dimcheck import can_fix, dim_scale, odd_dims, plan_fix, read_dims, refine_scale, text_dims
 from .holetable import is_grid_table, read_hole_tables
 from .partinfo import read_part_info
 from .reader import (DEFAULT_IGNORE, find_scale, label_views, pick_plan_front, pick_side, read_sheet,
@@ -421,6 +421,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         return f"1:{x:g}" if x >= 1 else f"{1 / x:g}:1"
     dim_list = [] if scale else read_dims(sheet.dims, [v for v in views if v.name != "iso"])
     ds = dim_scale(dim_list)
+    if not ds and not scale and not dim_list:
+        # 치수 개체가 없으면(PDF, 분해한 치수) 숫자 글과 그 옆 치수선 길이로
+        ds = dim_scale(text_dims(sheet.texts, getattr(sheet, "anno_lines", [])))
     if not scale:
         num_scale = s if s_src == "치수 대조" else None
         by_dims = ds["s"] if ds else num_scale
@@ -452,10 +455,17 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         elif not got:
             sheet_pending.append("dims")
             warn(f"적힌 치수와 그려진 길이가 다른 곳이 {len(odd)}개 있습니다({lst}). 보고서 '고르기'를 보고 --pick dims=drawn 또는 dims=written 으로 다시 돌려 주세요.")
-    W, D = plan.w * s, plan.h * s
+    # 흔하지 않은 배율(용지에 맞춰 줄인 PDF)이면 PDF 좌표의 백만분의 몇 어긋남이 그대로 커지므로 0.001 mm 격자에 맞춘다
+    # PDF는 좌표가 백만분의 몇 어긋나 있다(용지에 맞춰 줄였거나 pt↔mm 반올림): 치수 숫자와 투상도 크기가 0.01% 안에서 맞으면 그 비로 배율을 다듬는다
+    s = refine_scale(sheet.texts, views, s)
+    Q = 0.0 if any(abs(s / c - 1) < 1e-9 for c in (1, 2, 2.5, 3, 4, 5, 10, 20, 0.5, 0.4, 0.25, 0.2, 0.1, 25.4)) else 0.001
+
+    def snap_q(v):
+        return round(v / Q) * Q if Q else v
+    W, D = snap_q(plan.w * s), snap_q(plan.h * s)
 
     def place(view, edges):
-        return [e.placed(view.bbox[0], view.bbox[1], s) for e in edges]
+        return [e.placed(view.bbox[0], view.bbox[1], s, Q) for e in edges]
 
     # ---- 평면도 면
     top = regions(place(plan, plan.edges), gap, "top", plan)
@@ -1337,7 +1347,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         "투상도": [{"이름": v.name or "?", "크기": [_r(v.w * s), _r(v.h * s)]} for v in views],
         "사용한_투상도": ["평면도"] + [VIEW_KO[sd] for sd, _, _ in side_regs],
         "외형_자르기": silhouettes,
-        "축척": {"배율": s, "출처": s_src},
+        "축척": {"배율": float(f"{s:.5g}"), "출처": s_src},
         "두께": {"값": T, "출처": t_src},
         "선_정리": top.g.stats,
         "형상": [{"형상": f.label(), "깊이": ("관통" if f.depth == THRU else f.depth), "근거": f.source}
