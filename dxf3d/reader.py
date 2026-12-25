@@ -65,12 +65,15 @@ class View:
         return self.bbox[3] - self.bbox[1]
 
 
+HIDDEN_LAYER_RE = re.compile(r"^HID|HIDDEN|DASHED|숨은|파선", re.I)
+
+
 @dataclass
 class Sheet:
     items: list
     texts: list
     skipped: dict
-    views: list = field(default_factory=list)
+    hidden: list = field(default_factory=list)      # 숨은선 객체(아래쪽 형상 찾기용)
 
 
 def _xy(p):
@@ -105,9 +108,16 @@ def _is_slanted(e):
     return min(dx, dy) > 0.02 * max(dx, dy)
 
 
+def _text_pos(e):
+    """맞춤(가운데·오른쪽 등)이 있는 TEXT는 맞춤점이 실제 위치다."""
+    if e.dxftype() == "TEXT" and (e.dxf.get("halign", 0) or e.dxf.get("valign", 0)) and e.dxf.hasattr("align_point"):
+        return _xy(e.dxf.align_point)
+    return _xy(e.dxf.insert)
+
+
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
-    items, texts, skipped = [], [], {}
+    items, texts, skipped, hidden = [], [], {}, []
 
     def skip(t, why):
         key = f"{t}({why})"
@@ -128,15 +138,27 @@ def read_sheet(doc, ignore_patterns):
         layer = e.dxf.get("layer", "0")
         if t in ("TEXT", "MTEXT"):
             raw = e.plain_text() if t == "MTEXT" else e.dxf.text
-            texts.append(Text(decode_text(raw), _xy(e.dxf.insert), layer))
+            texts.append(Text(decode_text(raw), _text_pos(e), layer))
             continue
         if t == "DIMENSION":
+            # 치수 블록(*Dn)이 있으면 그 안의 글자가 화면에 보이는 그대로다
+            try:
+                bt = [x for x in e.virtual_entities() if x.dxftype() in ("TEXT", "MTEXT")]
+            except Exception:
+                bt = []
+            if bt:
+                for x in bt:
+                    raw = x.plain_text() if x.dxftype() == "MTEXT" else x.dxf.text
+                    texts.append(Text(decode_text(raw), _text_pos(x), layer))
+                skip(t, "치수")
+                continue
             txt = e.dxf.get("text", "")
             if txt and txt not in ("<>", " "):
                 texts.append(Text(decode_text(txt), _xy(e.dxf.get("text_midpoint", (0, 0))), layer))
             skip(t, "치수")
             continue
-        if any(r.search(layer) for r in ign):
+        is_hidden = bool(HIDDEN_LAYER_RE.search(layer))
+        if any(r.search(layer) for r in ign) and not is_hidden:
             skip(t, "무시 레이어")
             continue
         edges = []
@@ -171,8 +193,13 @@ def read_sheet(doc, ignore_patterns):
             skip(t, "미지원/무관")
             continue
         if edges:
-            items.append(Item(edges, layer, _bbox_of(edges), all(_is_slanted(x) for x in edges)))
-    return Sheet(items, texts, skipped)
+            it = Item(edges, layer, _bbox_of(edges), all(_is_slanted(x) for x in edges))
+            if is_hidden:
+                hidden.append(it)
+                skip(t, "숨은선")
+            else:
+                items.append(it)
+    return Sheet(items, texts, skipped, hidden)
 
 
 # ---------------------------------------------------------------- 투상도 나누기
@@ -217,8 +244,10 @@ def split_views(sheet, tol):
     clusters.sort(key=lambda v: _area(v.bbox), reverse=True)
     for c in clusters:
         _slant(c)
+    # (부품 윤곽이 우연히 √2 비율이어도 바깥에 다른 투상도가 있으면 도곽이 아니다)
     frames = [c for c in clusters if _is_paper(c.bbox) and c.slanted_ratio == 0 and
-              sum(1 for d in clusters if d is not c and d.slanted_ratio < 0.3 and _contains(c.bbox, d.bbox)) >= 2]
+              sum(1 for d in clusters if d is not c and d.slanted_ratio < 0.3 and _contains(c.bbox, d.bbox)) >= 2 and
+              all(d is c or _contains(c.bbox, d.bbox, tol) or _contains(d.bbox, c.bbox, tol) for d in clusters)]
     rest = [c for c in clusters if c not in frames]
 
     # 3) 다른 묶음 안에 들어 있는 묶음(구멍 등)은 바깥 묶음에 합치기
@@ -239,8 +268,9 @@ def split_views(sheet, tol):
 
 
 def _slant(v):
+    # 길이로 잰다: 원통끼리 만나는 곡선처럼 잘게 쪼갠 짧은 빗금이 많아도 정투상도는 정투상도
     ls = [e for e in v.edges if e.kind == "line"]
-    v.slanted_ratio = sum(_is_slanted(e) for e in ls) / max(1, len(ls))
+    v.slanted_ratio = sum(e.length for e in ls if _is_slanted(e)) / max(1e-9, sum(e.length for e in ls))
 
 
 def _touch(a, b, tol):
@@ -316,20 +346,23 @@ def pick_plan_front(views, texts, warn):
 
 
 # ---------------------------------------------------------------- 축척
-RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*$")
+RATIO_IN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)")
+SCALE_WORD_RE = re.compile(r"척도|SCALE|^\s*S\s*=", re.I)
 NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 
 
 def find_scale(texts, views, warn, cli_scale=None):
     if cli_scale:
         return cli_scale, "명령줄"
+    # 표제란 척도: '척도'·'SCALE'·'S=' 칸 옆의 '1 : 2'·'1/2', 또는 한 글에 'SCALE 1:2'·'S=1/2'
     title = None
-    has_scale_word = any(re.search(r"척도|SCALE", t.text, re.I) for t in texts)
+    has_scale_word = any(SCALE_WORD_RE.search(t.text) for t in texts)
     for t in texts:
-        m = RATIO_RE.match(t.text)
+        m = RATIO_IN_RE.search(t.text) if SCALE_WORD_RE.search(t.text) else RATIO_RE.match(t.text)
         if m and has_scale_word:
             a, b = float(m.group(1)), float(m.group(2))
-            if a > 0:
+            if a > 0 and b > 0:
                 title = b / a
                 break
     nums = [float(m.group(1)) for t in texts if (m := NUM_RE.match(t.text))]
@@ -338,10 +371,11 @@ def find_scale(texts, views, warn, cli_scale=None):
     def score(s):
         return sum(1 for n in nums if any(abs(x * s - n) <= 0.02 * max(1.0, n) for x in extents))
 
-    cands = {1.0}
+    # 표제란 척도가 없으면 흔한 척도 중 치수 숫자와 가장 많이 맞는 것(같으면 1:1)
+    cands = [1.0] if title else [1.0, 2.0, 2.5, 5.0, 10.0, 0.5, 0.2]
     if title:
-        cands.add(title)
-    best = max(cands, key=lambda s: (score(s), s == title))
+        cands.append(title)
+    best = max(cands, key=lambda s: (score(s), s == title, s == 1.0))
     if title and best != title and score(best) > score(title):
         warn(f"표제란 척도(1:{title:g})와 치수 숫자가 맞지 않아 치수 기준 배율 {best:g}을 썼습니다.")
         return best, "치수 대조"
@@ -351,3 +385,21 @@ def find_scale(texts, views, warn, cli_scale=None):
             warn(f"표제란 척도 1:{title:g}를 썼지만 치수 숫자로 확인하지 못했습니다.")
         return title, src
     return best, ("치수 대조" if score(best) else "기본 1:1")
+
+
+def pick_side(views, plan, front, first_angle):
+    """정면도 옆의 측면도를 고른다. 반환 (view, 'right'|'left')."""
+    if front is None:
+        return None, ""
+    for v in views:
+        if v.name in ("right", "left"):
+            return v, v.name
+    for v in views:
+        if v in (plan, front) or v.name == "iso" or v.slanted_ratio > 0.3:
+            continue
+        overlap = min(v.bbox[3], front.bbox[3]) - max(v.bbox[1], front.bbox[1])
+        if overlap > 0.8 * min(v.h, front.h) and abs(v.h - front.h) < 0.05 * max(v.h, front.h):
+            on_right = v.bbox[0] > front.bbox[2]
+            # 3각법: 오른쪽에 놓인 것이 우측면도, 1각법: 오른쪽에 놓인 것이 좌측면도
+            return v, ("right" if on_right != first_angle else "left")
+    return None, ""

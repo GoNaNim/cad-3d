@@ -31,9 +31,11 @@ def test_messy_lines(tmp_path):
     r = run("messy_lines.dxf", tmp_path)
     assert r["두께"]["값"] == 10
     assert r["선_정리"]["중복_제거"] >= 1 and r["선_정리"]["열린_선_제거"] >= 1
-    removed = 100 * 15 * 3 + 30 * 20 * 4 + 10 * 10 * 10 + 4 * pi * 16 * 10
+    # 깊이 표시 없는 10×10 안쪽 윤곽은 관통으로 짐작하지 않고 깎지 않은 채 '고르기'로 남긴다
+    removed = 100 * 15 * 3 + 30 * 20 * 4 + 4 * pi * 16 * 10
     assert r["부피(mm3)"] == pytest.approx(60000 - removed, abs=0.01)
     assert len(r["경고"]) == 1 and "10×10" in r["경고"][0]
+    assert len(r["고르기"]) == 1 and "관통(창)" in r["고르기"][0]["보기"]
 
 
 def test_sheet_3view(tmp_path):
@@ -50,3 +52,61 @@ def test_strict_stops_on_warning(tmp_path):
     from dxf3d import ConvertError
     with pytest.raises(ConvertError):
         run("messy_lines.dxf", tmp_path, strict=True)
+
+
+def test_sheet_side_bottom(tmp_path):
+    r = run("sheet_side_bottom.dxf", tmp_path)
+    assert r["사용한_투상도"] == ["평면도", "정면도", "우측면도"]
+    assert r["두께"]["값"] == 40
+    removed = (30 * 60 * 15 + 2 * pi * 16 * 40 + pi * 25 * 40      # 어깨, Ø8×2, Ø10 관통
+               + pi * 25 * 25 + pi * 9 * 15 + 30 * 20 * 6)          # 앞 Ø10, 옆 Ø6, 아래 포켓
+    assert r["부피(mm3)"] == pytest.approx(100 * 60 * 40 - removed, abs=0.01)
+    sides = {f["형상"]: f["깊이"] for f in r["형상"]}
+    assert sides["원 Ø10 (앞)"] == 25 and sides["원 Ø6 (오른쪽)"] == 15
+    assert sum("(아래)" in f["형상"] for f in r["형상"]) == 1
+    assert r["경고"] == []
+
+
+def test_step_from_side_view_without_note(tmp_path):
+    """'단' 주기를 지워도 우측면도 외형으로 같은 단이 만들어져야 한다."""
+    import ezdxf
+    doc = ezdxf.readfile(S / "sheet_3view.dxf")
+    for e in list(doc.modelspace().query("TEXT")):
+        if "B2E8" in e.dxf.text or "단(" in e.dxf.text:
+            doc.modelspace().delete_entity(e)
+    f = tmp_path / "no_step_note.dxf"
+    doc.saveas(f)
+    r = convert(f, tmp_path, formats=())[1]
+    assert "우측면도" in r["외형_자르기"]
+    assert r["부피(mm3)"] == pytest.approx(249769.66, abs=0.01)
+    assert not any("단(턱)" in w for w in r["경고"])
+
+
+# 웹 CAD(GoNaNim/web-3d-cad)가 그린 도면: 치수 개체, 3면도. 원래 모델 부피 + 막힌 구멍 드릴 끝(파이썬은 평바닥)
+@pytest.mark.parametrize("name, volume, tips", [
+    ("web_mold_plate.dxf", 1002657.27, 346.60),     # 보스·섬·접시·2단 포켓·옆 구멍
+    ("web_flange.dxf", 169564.32, 0.0),             # 허브 = 보스, 가운데 구멍은 보스 위에서 관통
+    ("web_cbore_depths.dxf", 143445.17, 0.0),       # 같은 지름 카운터보어 깊이 4·11을 숨은선으로 가름
+])
+def test_web_drawings(tmp_path, name, volume, tips):
+    r = run("web/" + name, tmp_path)
+    assert r["부피(mm3)"] == pytest.approx(volume + tips, rel=0.002)
+    assert r["경고"] == []
+
+
+def test_web_mold_plate_thickness(tmp_path):
+    r = run("web/web_mold_plate.dxf", tmp_path)
+    assert r["두께"]["값"] == 40 and "보스" in r["두께"]["출처"]
+    assert r["크기(mm)"] == [200, 150, 48]
+
+
+# 3면도: 웹 CAD와 같은 도면, 같은 부피(파이썬은 막힌 구멍 바닥이 평평해 드릴 끝 원뿔만큼 적게 깎음)
+@pytest.mark.parametrize("name, vol, tips", [
+    ("web/web_rib_bracket.dxf", 52256.30, 0.0),       # 측면도 삼각 면 = 평면도 좁은 사각(리브)
+    ("web/web_back_holes.dxf", 124047.45, 83.51),     # 옆 투상도 숨은 원 + '(뒤쪽)' 주기 = 뒷면·왼쪽 면 구멍
+    ("web/web_flange_bare.dxf", 169564.32, 0.0),      # 주기 없음: 허브는 외형으로 솟고 구멍은 숨은선으로 관통
+])
+def test_three_view(tmp_path, name, vol, tips):
+    r = run(name, tmp_path)
+    assert r["부피(mm3)"] == pytest.approx(vol + tips, rel=2e-4)
+    assert not r["경고"] and not r["고르기"]

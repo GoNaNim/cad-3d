@@ -115,6 +115,13 @@ class Edge:
             prev = t
         return out
 
+    def placed(self, ox, oy, s):
+        """(ox, oy)를 원점으로 옮기고 s배 한다."""
+        if self.kind == "line":
+            return Edge.line(((self.p[0] - ox) * s, (self.p[1] - oy) * s),
+                             ((self.q[0] - ox) * s, (self.q[1] - oy) * s), self.layer)
+        return Edge.arc(((self.c[0] - ox) * s, (self.c[1] - oy) * s), self.r * s, self.a0, self.a1, self.layer)
+
     def scaled(self, s):
         if self.kind == "line":
             return Edge.line((self.p[0] * s, self.p[1] * s), (self.q[0] * s, self.q[1] * s), self.layer)
