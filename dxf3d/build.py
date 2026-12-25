@@ -757,6 +757,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if len(sides) > 1:
             near = min(sides, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in hits if f.side == sd))
             hits = [f for f in hits if f.side == near]
+        # (뒤쪽) 표시가 없어도 옆 투상도의 숨은 원만 지름이 맞으면(앞에서 보이지 않는 반대쪽 구멍) 그것으로. 개수가 맞을 때만
+        if not n.back and n.side != "bottom" and not hits and hole_like(n):
+            bk = [f for f in back_faces if f.kind == "원" and _num_close(f.dia, n.dia)]
+            if bk and len(bk) == (n.count or 1):
+                hits = bk
+                for f in bk:
+                    f.hidden_thru = True
         return hits
 
     # 같은 지름에 깊이가 다른 구멍 주기가 같은 원들에 걸리면, 원마다 어느 주기인지 정면·측면 숨은선으로 가른다
@@ -769,6 +776,46 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             any(f in hits and f.side == "top" for f in hits_of(m)) for m in notes)
 
     amb = []
+    # 정면·측면 외형(투상도 좌표 u 가로, z 세로)을 높이 z에서 가로로 자른 구간들
+    def spans_at(poly, z):
+        xs = []
+        for i in range(len(poly)):
+            a, b = poly[i], poly[(i + 1) % len(poly)]
+            if (a[1] <= z) != (b[1] <= z):
+                xs.append(a[0] + (z - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        xs.sort()
+        return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
+
+    # 아래 발 찾기: 정면도와 옆 투상도 외형 모두 맨 아래 높이 h 띠가 폭 Ø 하나뿐이고 그 위는 더 넓다
+    feet = []
+
+    def foot_of(n):
+        fv = next((x for x in side_regs if x[0] == "front"), None)
+        sv = next((x for x in side_regs if x[0] in ("right", "left")), None)
+        if not fv or not sv or not (n.dia and n.dia > 0) or not (n.height and n.height > 0):
+            return None
+        of, os_ = _largest_outer(fv[2]), _largest_outer(sv[2])
+        if of is None or os_ is None:
+            return None
+        # 위로 솟은 보스는 평면도에 늘 보이므로 아래 발만 찾는다
+        for at in ("bottom",):
+            zin, zout = n.height / 2, n.height + 0.05
+            c = []
+            for o in (of, os_):
+                a, b = spans_at(o.poly, zin), spans_at(o.poly, zout)
+                if len(a) != 1 or abs(a[0][1] - a[0][0] - n.dia) > 0.05:
+                    c.append(None)
+                    continue
+                if not any(u0 < a[0][0] - 0.05 and u1 > a[0][1] + 0.05 for u0, u1 in b):
+                    c.append(None)
+                    continue
+                c.append((a[0][0] + a[0][1]) / 2)
+            if c[0] is None or c[1] is None:
+                continue
+            cy = D - c[1] if sv[0] == "left" else c[1]
+            return {"at": at, "center": (_r(c[0]), _r(cy)), "dia": n.dia, "h": n.height, "text": n.text}
+        return None
+
     for n in notes:
         hits = hits_of(n)
         if conflict(n, hits):
@@ -780,6 +827,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if not hits and n.kind == "step" and step_shown(n):
             n.matched, n.explained = 1, True
             continue
+        # 원형 보스가 평면도에 안 보이면(아래로 난 발): 정면·측면 외형의 맨 아래(또는 맨 위) 띠가 보스 지름·높이와 같으면 그 자리의 보스
+        if not hits and n.kind == "boss":
+            ft = foot_of(n)
+            if ft:
+                feet.append(ft)
+                n.matched = 1
+                continue
         if not hits:
             where = "평면도 숨은선" if n.side == "bottom" else "투상도"
             warn(f"주기 '{n.text}'에 맞는 형상을 {where}에서 찾지 못했습니다.")
@@ -824,6 +878,20 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 f.depth, f.source, f.from_note = d, f"주기 '{n.text}'", True
             if (f.side == "bottom" or f in back_faces) and f not in faces:
                 faces.append(f)
+
+    # 아래 발이 있으면 발 밖의 아랫면은 발 높이만큼 위에 있다: 주기로 읽은 아래 자리 깊이는 그 면부터
+    for ft in feet:
+        if ft["at"] != "bottom":
+            continue
+        for f in faces:
+            if f.side != "bottom" or not f.from_note or not (f.depth and f.depth > 0) or f.depth == THRU:
+                continue
+            c = f.center if f.kind == "원" else _inner_point(f)
+            if c and math.hypot(c[0] - ft["center"][0], c[1] - ft["center"][1]) < ft["dia"] / 2:
+                continue
+            f.depth = _r(f.depth + ft["h"])
+            f.source += f" (발 {ft['h']:g} 위 아랫면부터)"
+        assumptions.append(f"주기 '{ft['text']}': 평면도에 안 보여 정면·측면 외형 맨 아래 띠로 자리를 찾았습니다(아래로 난 발).")
 
     # 두께: 정면도 높이에 위로 솟은 보스가 들어 있으면 뺀다
     boss_max = max([f.boss for f in faces if f.boss] or [0.0])
@@ -1074,6 +1142,19 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             warn(f"{f.label()}의 깊이를 투상도 숨은선으로 하나로 정하지 못했습니다("
                  + ", ".join(f"{nm} {'/'.join(dtxt(d) for d in ds)}" for ds, nm in seen) + "). 보고서 '고르기'에서 골라 주세요.")
             ask(f, f"{f.label()}: 투상도마다 깊이가 다르게 보입니다", [("관통" if d == THRU else f"깊이 {d:g}", d) for d in opts])
+    # '관통'인데 반대쪽 투상도에 숨은 원으로 그려졌으면 끝까지 뚫리지 않았다(뚫렸으면 보이는 원): 첫 벽만 뚫는다.
+    # 벽 깊이를 평면도 숨은선으로 못 재면 고르게 한다
+    for f in back_faces:
+        if not getattr(f, "hidden_thru", False) or f.depth != THRU:
+            continue
+        d = plan_depth(f)
+        full = D if f.side in ("front", "back") else W
+        if d is not None and d < full - 0.05:
+            f.depth = d
+            f.source += f" (관통: 첫 벽 {d:g}까지, 반대쪽은 숨은 원)"
+        else:
+            warn(f"{f.label()}: 주기는 관통인데 {VIEW_KO[f.view_side]}에 숨은 원으로 그려져 끝까지 뚫리지 않았습니다. 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{f.label()}: 관통인데 반대쪽에서 숨은 원입니다", [("끝까지 관통", THRU), ("만들지 않음", 0.0)])
     # 깊이를 끝내 모르는 뒤쪽 숨은 원: 만들지 않고 고르게 한다
     for f in back_faces:
         if f.depth is None:
@@ -1333,6 +1414,14 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         for H, dep in raised:
             if H.comp == comp or top.host_of.get(H.comp) is not None:
                 body = body.cut(_prism(H.cycle, H.holes, top.g, lambda u, v: cq.Vector(u, v, T - dep), cq.Vector(0, 0, dep + 1)))
+        for ft in feet:                       # 아래(위)로 난 원형 발: 외형 자르기가 남긴 네모 발을 둥글게
+            cx, cy = ft["center"]
+            if not point_in_poly((cx, cy), oc.poly):
+                continue
+            z0 = 0.0 if ft["at"] == "bottom" else T - ft["h"]
+            r = ft["dia"] / 2
+            box = cq.Solid.makeBox(2 * r + 0.002, 2 * r + 0.002, ft["h"], cq.Vector(cx - r - 0.001, cy - r - 0.001, z0))
+            body = body.cut(box).fuse(cq.Solid.makeCylinder(r, ft["h"], cq.Vector(cx, cy, z0)))
         for f in faces:                       # 보스: 윗면 위로 원기둥
             if f.boss and f.side == "top" and f.comp != comp and (top.host_of.get(f.comp) is None or top.host_of.get(f.comp).comp == comp):
                 body = body.fuse(cq.Solid.makeCylinder(f.dia / 2, f.boss + E, cq.Vector(f.center[0], f.center[1], T - E)))

@@ -41,6 +41,17 @@ CSK_RE = re.compile(r"접시|카운터\s*싱크|CSK|COUNTERSINK", re.I)
 CBORE_RE = re.compile(r"카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE", re.I)
 # 탭: '4-M6×1 깊이 12', 'M8×1.25-6H DP15', '2-M5 TAP THRU', 'M6 탭 깊이 10 (드릴 Ø5 깊이 14)'. 나사 피치가 없으면 보통 나사
 TAP_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?(?<![A-Za-z])M\s*(\d+(?:\.\d+)?)(?:\s*[×xX*]\s*(\d+(?:\.\d+)?))?(?:\s*-\s*\d[GHgh])?")
+
+
+# 지름 바로 뒤의 M7·H7 같은 끼워맞춤 기호(Ø19 M7)는 나사가 아니다
+_FIT_BEFORE = re.compile(r"[Ø⌀]\s*\d+(?:\.\d+)?\s*$")
+
+
+def _tap_search(s):
+    for m in TAP_RE.finditer(s):
+        if not _FIT_BEFORE.search(s[:s.index("M", m.start())]):
+            return m
+    return None
 DRILL_RE = re.compile(r"드릴|기초\s*구멍|밑\s*구멍|DRILL|TAP\s*DRILL|下穴", re.I)
 TAPWORD_RE = re.compile(r"탭|TAP", re.I)
 COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75, "M14": 2.0, "M16": 2.0, "M20": 2.5, "M24": 3.0}
@@ -111,7 +122,7 @@ def parse_notes(texts, warn):
             continue
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
-        tm = TAP_RE.search(s)
+        tm = _tap_search(s)
         if tm and float(tm.group(2)) <= 64 and not DRILL_RE.search(s[:tm.start()]) and (d or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
             dm_ = DRILL_RE.search(s)
             di = dm_.start() if dm_ else -1
