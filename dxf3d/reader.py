@@ -119,7 +119,19 @@ def _text_pos(e):
 
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
-    items, texts, skipped, hidden, dims = [], [], {}, [], []
+    items, texts, skipped, hidden, dims, arrows = [], [], {}, [], [], []
+    # 선 종류로 가르기: 개체에 직접 붙은 선 종류, 없거나 BYLAYER면 레이어 표의 선 종류
+    lt_hid = re.compile(r"HIDDEN|DASHED|^DASH|숨은|파선", re.I)
+    lt_cen = re.compile(r"CENTER|CHAIN|DASHDOT|DASH.?DOT|PHANTOM|중심|쇄선", re.I)
+
+    def lt_of(e, layer):
+        v = e.dxf.get("linetype", "") or ""
+        if v and not re.match(r"^BY(LAYER|BLOCK)$", v, re.I):
+            return v
+        try:
+            return doc.layers.get(layer).dxf.get("linetype", "") or ""
+        except Exception:
+            return ""
 
     def skip(t, why):
         key = f"{t}({why})"
@@ -175,7 +187,31 @@ def read_sheet(doc, ignore_patterns):
                     dims.append(d)
             skip(t, "치수")
             continue
+        lt = lt_of(e, e.dxf.get("layer", "0"))
+        if lt_cen.search(lt) and not HIDDEN_LAYER_RE.search(layer):
+            skip(t, "중심선 선 종류")
+            continue
+        if lt_hid.search(lt) and not HIDDEN_LAYER_RE.search(layer) and not any(r.search(layer) for r in ign):
+            layer = "HIDDEN"
         is_hidden = bool(HIDDEN_LAYER_RE.search(layer))
+        if t in ("SOLID", "TRACE"):
+            # 분해한 치수의 화살표(칠한 삼각형): 끝점과 방향만 남겨 치수선·보조선을 걷어 내는 데 쓴다
+            vs = []
+            for k in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                q = _xy(e.dxf.get(k, (0, 0)))
+                if all(math.dist(q, r) >= 1e-6 for r in vs):
+                    vs.append(q)
+            if len(vs) == 3:
+                side = [math.dist(vs[1], vs[2]), math.dist(vs[0], vs[2]), math.dist(vs[0], vs[1])]
+                k0 = side.index(min(side))
+                tip = vs[k0]
+                o = [v for i, v in enumerate(vs) if i != k0]
+                base = ((o[0][0] + o[1][0]) / 2, (o[0][1] + o[1][1]) / 2)
+                L = math.dist(tip, base)
+                if 1e-6 < L < 8 and side[k0] < L:
+                    arrows.append({"tip": tip, "dir": ((tip[0] - base[0]) / L, (tip[1] - base[1]) / L)})
+            skip(t, "화살표")
+            continue
         if any(r.search(layer) for r in ign) and not is_hidden:
             skip(t, "무시 레이어")
             continue
@@ -217,7 +253,9 @@ def read_sheet(doc, ignore_patterns):
                 skip(t, "숨은선")
             else:
                 items.append(it)
-    return Sheet(items, texts, skipped, hidden, dims)
+    sh = Sheet(items, texts, skipped, hidden, dims)
+    sh.arrows = arrows
+    return sh
 
 
 # ---------------------------------------------------------------- 투상도 나누기
@@ -234,8 +272,105 @@ def _is_paper(b):
     return w > 0 and abs(h / w - math.sqrt(2)) < 0.03
 
 
+def _peel_dangling(items, tol0):
+    """한쪽 끝이 아무 데도 닿지 않은 직선(지시선·치수 보조선 등을 외형 레이어에 그린 도면)은 형상이 아니다.
+    투상도의 선은 끝이 늘 다른 선에 닿는다. 끝이 떨어진 직선을 되풀이해 걷어 낸다(겹쳐 이어진 지시선도)."""
+    from .geom2d import _bbox_hit
+    tol = max(3.0, 4 * tol0)   # 끊긴 외형선의 틈(수 mm까지)은 떨어진 끝으로 보지 않는다
+    lines = [it for it in items if len(it.edges) == 1 and it.edges[0].kind == "line"]
+    if not lines:
+        return items
+    gone = set()
+
+    def others(it):
+        return [u for u in items if u is not it and id(u) not in gone and _bbox_hit(u.bbox, it.bbox, tol)]
+
+    def end_free(it, end):
+        for u in others(it):
+            for b in u.edges:
+                if b.kind == "line" and min(math.dist(b.p, end), math.dist(b.q, end)) <= tol:
+                    return False
+                if b.project(end)[1] <= tol:
+                    return False
+        return True
+
+    # 누진 치수 원점 표시(작은 원 + 그 원으로 들어가는 짧은 선 하나)도 형상이 아니다
+    def is_small(it):
+        es = it.edges
+        if not es or not all(e.kind == "arc" and e.r <= 2 and math.dist(e.c, es[0].c) < 1e-6 for e in es):
+            return False
+        return sum(e.length for e in es) > 2 * math.pi * es[0].r * 0.99
+    small = [it for it in items if is_small(it)]
+    line_ids = {id(x) for x in lines}
+    for _ in range(6):
+        changed = False
+        for it in lines:
+            if id(it) in gone:
+                continue
+            e = it.edges[0]
+            if end_free(it, e.p) or end_free(it, e.q):
+                gone.add(id(it))
+                changed = True
+        for it in small:
+            if id(it) in gone:
+                continue
+            t = [u for u in others(it) if any(_touch(a, b, tol0) for a in it.edges for b in u.edges)]
+            if len(t) != 1 or id(t[0]) not in line_ids:
+                continue
+            L, c, r = t[0].edges[0], it.edges[0].c, it.edges[0].r
+            dx, dy = L.q[0] - L.p[0], L.q[1] - L.p[1]
+            n = math.hypot(dx, dy)
+            if n > 1e-9 and abs((c[0] - L.p[0]) * dy - (c[1] - L.p[1]) * dx) / n < 0.5 * r:
+                gone.add(id(it))
+                changed = True
+        if not changed:
+            break
+    return [it for it in items if id(it) not in gone] if gone else items
+
+
+def _strip_dims(items, arrows, tol0):
+    """분해한 치수: 화살표 끝에 닿고 화살표와 나란한 직선은 치수선·지시선,
+    그 치수선 끝을 지나며 직각인 직선은 치수 보조선이다."""
+    if not arrows:
+        return items
+    tol = max(0.3, tol0)
+    lines = [it for it in items if len(it.edges) == 1 and it.edges[0].kind == "line"]
+    gone, dim_lines = set(), []
+
+    def unit(e):
+        dx, dy = e.q[0] - e.p[0], e.q[1] - e.p[1]
+        n = math.hypot(dx, dy)
+        return dx / n, dy / n
+    for a in arrows:
+        for it in lines:
+            if id(it) in gone:
+                continue
+            e = it.edges[0]
+            u = unit(e)
+            if abs(u[0] * a["dir"][1] - u[1] * a["dir"][0]) > 0.02:
+                continue
+            if e.project(a["tip"])[1] > tol:
+                continue
+            gone.add(id(it))
+            dim_lines.append(e)
+    for it in lines:
+        if id(it) in gone:
+            continue
+        e = it.edges[0]
+        u = unit(e)
+        for D in dim_lines:
+            w = unit(D)
+            if abs(u[0] * w[0] + u[1] * w[1]) > 0.02:
+                continue
+            hit = any(e.project(q)[1] <= tol for q in (D.p, D.q))
+            if hit and min(D.project(q)[1] for q in (e.p, e.q)) <= 6:
+                gone.add(id(it))
+                break
+    return [it for it in items if id(it) not in gone] if gone else items
+
+
 def split_views(sheet, tol):
-    items = sheet.items
+    items = _peel_dangling(_strip_dims(sheet.items, getattr(sheet, "arrows", []), tol), tol)
     n = len(items)
     parent = list(range(n))
 
@@ -334,6 +469,10 @@ def pick_plan_front(views, texts, warn):
     plan = next((v for v in ortho if v.name == "plan"), None)
     front = next((v for v in ortho if v.name == "front"), None)
     first_angle = any(re.search(r"1\s*각법|FIRST\s*ANGLE", t.text, re.I) for t in texts)
+    marked = first_angle or any(re.search(r"3\s*각법|THIRD\s*ANGLE", t.text, re.I) for t in texts)
+
+    def ov(a, b):
+        return min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
     if plan is None:
         if len(ortho) == 1:
             plan = ortho[0]
@@ -348,6 +487,26 @@ def pick_plan_front(views, texts, warn):
                     if overlap > 0.8 * min(a.w, b.w) and abs(a.w - b.w) < 0.05 * max(a.w, b.w):
                         upper, lower = (a, b) if a.bbox[1] > b.bbox[3] else (b, a)
                         pairs.append((lower, upper) if first_angle else (upper, lower))
+            # 각법 표시가 없으면 세 번째 투상도(측면도)가 어느 쪽과 나란한지로 가린다:
+            # 3각법은 측면도가 아래쪽(정면도) 옆, 1각법은 위쪽(정면도) 옆에 놓인다
+            # 표시가 있어도 배치와 다르면(글만 바뀐 도면) 배치를 따르고 알린다
+            if pairs:
+                p0, p1 = pairs[0]
+                up = p0 if p0.bbox[1] > p1.bbox[3] else p1
+                lo = p1 if up is p0 else p0
+
+                def row_with(a):
+                    return any(v is not up and v is not lo and ov(v, a) < 0 and
+                               min(v.bbox[3], a.bbox[3]) - max(v.bbox[1], a.bbox[1]) > 0.8 * min(v.h, a.h) and
+                               abs(v.h - a.h) < 0.05 * max(v.h, a.h) for v in ortho)
+                r_up, r_lo = row_with(up), row_with(lo)
+                by_layout = True if (r_up and not r_lo) else False if (r_lo and not r_up) else None
+                if by_layout is not None and (not marked or by_layout != first_angle):
+                    if marked:
+                        warn(f"도면에 {'1각법' if first_angle else '3각법'}이라 적혀 있지만 투상도 배치는 "
+                             f"{'1각법' if by_layout else '3각법'}입니다. 배치를 따랐습니다. 확인해 주세요.")
+                    first_angle = by_layout
+                    pairs[0] = (lo, up) if by_layout else (up, lo)
             if pairs:
                 plan, front2 = pairs[0]
                 front = front or front2
@@ -355,33 +514,63 @@ def pick_plan_front(views, texts, warn):
             elif ortho:
                 plan = max(ortho, key=lambda v: _area(v.bbox))
                 warn("평면도를 확실히 찾지 못해 가장 큰 그림을 평면도로 썼습니다.")
+    # 이름표로 고른 평면도·정면도의 위아래가 각법 표시와 반대면(3각법은 평면도가 위, 1각법은 아래) 알린다
+    named = any(v.name == "plan" for v in ortho) and any(v.name == "front" for v in ortho)
+    if marked and named:
+        above, below = plan.bbox[1] > front.bbox[3] - 1e-6, plan.bbox[3] < front.bbox[1] + 1e-6
+        if (above and first_angle) or (below and not first_angle):
+            warn(f"도면에 {'1각법' if first_angle else '3각법'}이라 적혀 있지만 평면도가 정면도 {'위' if above else '아래'}에 있어 "
+                 f"배치는 {'3각법' if above else '1각법'}입니다. 이름표대로 읽었습니다. 확인해 주세요.")
+            first_angle = not above
     if plan is not None and front is None:
         cands = [v for v in ortho if v is not plan and
                  min(v.bbox[2], plan.bbox[2]) - max(v.bbox[0], plan.bbox[0]) > 0.8 * min(v.w, plan.w)]
         if cands:
             front = min(cands, key=lambda v: abs(v.bbox[3] - plan.bbox[1]) if not first_angle else abs(v.bbox[1] - plan.bbox[3]))
-    return plan, front
+    return plan, front, first_angle
 
 
 # ---------------------------------------------------------------- 축척
 RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*$")
 RATIO_IN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)")
-SCALE_WORD_RE = re.compile(r"척도|SCALE|^\s*S\s*=", re.I)
+SCALE_WORD_RE = re.compile(r"척도|축척|SCALE|^\s*S\s*=", re.I)
+SCALE_LABEL_RE = re.compile(r"^\s*(척도|축척|SCALE|S\s*=?)\s*:?\s*$", re.I)
+DETAIL_RE = re.compile(r"상세|DETAIL|단면|SECTION|투상|VIEW|확대", re.I)
 NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 
 
 def find_scale(texts, views, warn, cli_scale=None):
     if cli_scale:
         return cli_scale, "명령줄", None
-    # 표제란 척도: '척도'·'SCALE'·'S=' 칸 옆의 '1 : 2'·'1/2', 또는 한 글에 'SCALE 1:2'·'S=1/2'
+    # ① 표제란 '척도' 칸의 값(같은 줄 오른쪽 또는 같은 칸 아래) ② 한 글에 'SCALE 1:2'(상세도·단면 이름표는 뺌)
+    # ③ 척도 낱말이 있는 도면의 비율 글
     title = None
     has_scale_word = any(SCALE_WORD_RE.search(t.text) for t in texts)
+
+    def ok(m):
+        return m and float(m.group(1)) > 0 and float(m.group(2)) > 0
     for t in texts:
-        m = RATIO_IN_RE.search(t.text) if SCALE_WORD_RE.search(t.text) else RATIO_RE.match(t.text)
-        if m and has_scale_word:
-            a, b = float(m.group(1)), float(m.group(2))
-            if a > 0 and b > 0:
-                title = b / a
+        if not SCALE_LABEL_RE.search(t.text):
+            continue
+        near = [u for u in texts if u is not t and RATIO_RE.match(u.text) and (
+            (abs(u.pos[1] - t.pos[1]) <= 3 and 0.5 < u.pos[0] - t.pos[0] < 120) or
+            (1 <= t.pos[1] - u.pos[1] <= 9 and -2 < u.pos[0] - t.pos[0] < 8))]
+        near.sort(key=lambda u: math.dist(u.pos, t.pos))
+        m = RATIO_RE.match(near[0].text) if near else None
+        if ok(m):
+            title = float(m.group(2)) / float(m.group(1))
+            break
+    if title is None:
+        for t in texts:
+            m = RATIO_IN_RE.search(t.text) if SCALE_WORD_RE.search(t.text) and not DETAIL_RE.search(t.text) else None
+            if ok(m):
+                title = float(m.group(2)) / float(m.group(1))
+                break
+    if title is None and has_scale_word:
+        for t in texts:
+            m = RATIO_RE.match(t.text)
+            if ok(m):
+                title = float(m.group(2)) / float(m.group(1))
                 break
     nums = [float(m.group(1)) for t in texts if (m := NUM_RE.match(t.text))]
     extents = [x for v in views if v.name != "iso" for x in (v.w, v.h) if x > 1e-6]

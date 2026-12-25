@@ -123,3 +123,26 @@ def test_scanned_pdf_refused(tmp_path):
     from dxf3d import ConvertError
     with pytest.raises(ConvertError, match="스캔"):
         run("web/scanned.pdf", tmp_path)
+
+
+# 현장 도면처럼 어려운 도면(웹 CAD 점검 변형으로 만든 것): 경고 없이 같은 부피
+@pytest.mark.parametrize("name, vol, tips", [
+    ("hard_exploded_flange.dxf", 169564.32, 0.0),     # 치수를 분해해 선·화살표가 레이어 0에(척도 1:2)
+    ("hard_exploded_plate.dxf", 197122.16, 0.0),      # 분해한 치수 + 탭 구멍
+    ("hard_layer0_plate.dxf", 147194.27, 0.0),        # 레이어 0 하나, 숨은선·중심선은 선 종류로만
+    ("hard_first_angle_block.dxf", 369321.94, 104.69),  # 1각법, 투상도 이름표 없음
+    ("hard_title_en.dxf", 216970.81, 75.63),          # 영문 표제란('SCALE' 칸, 'GENERAL TOL.')
+    ("hard_detail_view.dxf", 218815.12, 57.34),       # 상세도(확대 척도)가 함께 있는 도면
+])
+def test_hard_drawings(tmp_path, name, vol, tips):
+    r = run("web/" + name, tmp_path)
+    assert r["부피(mm3)"] == pytest.approx(vol + tips, rel=2e-4)
+    assert not r["고르기"]
+
+
+def test_title_en_part_info(tmp_path):
+    from dxf3d.partinfo import read_part_info
+    from dxf3d.reader import read_sheet, DEFAULT_IGNORE
+    import ezdxf
+    info = read_part_info(read_sheet(ezdxf.readfile(S / "web/hard_title_en.dxf"), DEFAULT_IGNORE).texts)
+    assert (info["name"], info["material"], info["gentol"]) == ("RAND3-PLATE", "STS304", "KS B ISO 2768-f")
