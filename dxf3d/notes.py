@@ -39,6 +39,23 @@ BOSS_RE = re.compile(r"보스|BOSS", re.I)
 ISLAND_RE = re.compile(r"섬|ISLAND", re.I)
 CSK_RE = re.compile(r"접시|카운터\s*싱크|CSK|COUNTERSINK", re.I)
 CBORE_RE = re.compile(r"카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE", re.I)
+# 탭: '4-M6×1 깊이 12', 'M8×1.25-6H DP15', '2-M5 TAP THRU', 'M6 탭 깊이 10 (드릴 Ø5 깊이 14)'. 나사 피치가 없으면 보통 나사
+TAP_RE = re.compile(r"(?:(\d+)\s*[-xX×]\s*)?(?<![A-Za-z])M\s*(\d+(?:\.\d+)?)(?:\s*[×xX*]\s*(\d+(?:\.\d+)?))?(?:\s*-\s*\d[GHgh])?")
+DRILL_RE = re.compile(r"드릴|기초\s*구멍|밑\s*구멍|DRILL|TAP\s*DRILL|下穴", re.I)
+TAPWORD_RE = re.compile(r"탭|TAP", re.I)
+COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75, "M14": 2.0, "M16": 2.0, "M20": 2.5, "M24": 3.0}
+# 탭 기초 구멍(보통 나사, 웹 CAD 구멍 마법사·CAM과 같은 값). 없는 크기는 지름 − 피치
+TAP_DRILL = {"M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0, "M8": 6.8, "M10": 8.5, "M12": 10.2, "M16": 14.0}
+
+
+def tap_drill_of(size, pitch):
+    if (not pitch or pitch == COARSE.get(size)) and size in TAP_DRILL:
+        return TAP_DRILL[size]
+    return round((float(size[1:]) - (pitch or COARSE.get(size) or 1)) * 10) / 10
+
+
+def _size_name(v):
+    return "M" + (f"{v:g}")
 
 
 @dataclass
@@ -58,6 +75,13 @@ class Note:
     back: bool = False   # (뒤쪽): 투상도 반대쪽 면에서
     at: str | None = None
     explained: bool = False
+    # 탭
+    size: str = ""
+    pitch: float | None = None
+    tap_depth: float | None = None   # None = 모름(관통이면 through)
+    through: bool = False
+    drill: float | None = None
+    drill_depth: float | None = None
 
 
 def parse_thickness(texts):
@@ -83,6 +107,27 @@ def parse_notes(texts, warn):
         if hm and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
             notes.append(Note("island" if ISLAND_RE.search(s) else "boss", s, 0.0, dia=float(hole.group(2)),
                               count=int(hole.group(1) or 0), height=float(hm.group(1))))
+            continue
+        # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
+        # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
+        tm = TAP_RE.search(s)
+        if tm and float(tm.group(2)) <= 64 and not DRILL_RE.search(s[:tm.start()]) and (d or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
+            dm_ = DRILL_RE.search(s)
+            di = dm_.start() if dm_ else -1
+            tap_part, drill_part = (s[:di], s[di:]) if di > tm.start() else (s, "")
+            size = _size_name(float(tm.group(2)))
+            pitch = float(tm.group(3)) if tm.group(3) else COARSE.get(size)
+            td, tthru = DEPTH_RE.search(tap_part), bool(THRU_RE.search(tap_part))
+            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), DEPTH_RE.search(drill_part)
+            c2 = COUNT2_RE.search(s[tm.end():])
+            notes.append(Note("tap", s, None if tthru else (float(dd.group(1)) if dd else None),
+                              count=int(tm.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0), size=size, pitch=pitch,
+                              tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
+                              drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None))
+            continue
+        # 기초 구멍 줄만 따로 적힌 경우('드릴 Ø5 깊이 15'): 가까운 탭 줄에 붙인다(parse_notes_at에서)
+        if hole and DRILL_RE.search(s):
+            notes.append(Note("drill", s, None if (thru and not d) else (float(d.group(1)) if d else None), dia=float(hole.group(2))))
             continue
         if hole and CSK_RE.search(s) and not d:
             notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0)))
@@ -120,4 +165,25 @@ def parse_notes_at(texts, warn):
             n.back = bool(BACK_RE.search(n.text))
             n.at = next((k for k, rx in AT_RE if rx.search(n.text)), None)
         out += ns
-    return out
+    # 따로 적힌 기초 구멍 줄 → 가장 가까운 탭 줄(기초 구멍이 아직 없는 것). 붙을 탭이 없으면 보통 구멍 주기
+    for n in [x for x in out if x.kind == "drill"]:
+        near = sorted([x for x in out if x.kind == "tap" and x.drill is None and _d(x.pos, n.pos) < 20], key=lambda x: _d(x.pos, n.pos))
+        if near:
+            t = near[0]
+            t.drill, t.drill_depth = n.dia, n.depth
+            t.depth = None if t.through else n.depth
+            t.text = t.text + " / " + n.text
+            n.kind = "used"
+        else:
+            n.kind, n.count, n.cbore, n.back, n.at = "hole", 0, False, False, None
+    for n in out:
+        if n.kind == "tap":
+            if n.drill is None:
+                n.drill = tap_drill_of(n.size, n.pitch)
+            if n.through:
+                n.depth = None
+    return [x for x in out if x.kind != "used"]
+
+
+def _d(a, b):
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5

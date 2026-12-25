@@ -18,7 +18,8 @@ VIEW_NAMES = {
     "front": re.compile(r"^\s*(정면도|FRONT(\s*VIEW)?)\s*$", re.I),
     "right": re.compile(r"^\s*(우측면도|RIGHT(\s*SIDE)?(\s*VIEW)?)\s*$", re.I),
     "left": re.compile(r"^\s*(좌측면도|LEFT(\s*SIDE)?(\s*VIEW)?)\s*$", re.I),
-    "iso": re.compile(r"(등각|ISO)", re.I),
+    # "KS B ISO 2768" 같은 공차 글을 등각도 이름으로 읽지 않게 이름만 있는 글
+    "iso": re.compile(r"^\s*(등각\s*(투상)?도?|ISO(METRIC)?(\s*VIEW)?)\s*(\(.*\))?\s*$", re.I),
 }
 
 
@@ -74,6 +75,7 @@ class Sheet:
     texts: list
     skipped: dict
     hidden: list = field(default_factory=list)      # 숨은선 객체(아래쪽 형상 찾기용)
+    dims: list = field(default_factory=list)        # 치수 개체: 정의점 + 보이는 글(적힌 값과 그린 길이 대조용)
 
 
 def _xy(p):
@@ -117,7 +119,7 @@ def _text_pos(e):
 
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
-    items, texts, skipped, hidden = [], [], {}, []
+    items, texts, skipped, hidden, dims = [], [], {}, [], []
 
     def skip(t, why):
         key = f"{t}({why})"
@@ -146,15 +148,31 @@ def read_sheet(doc, ignore_patterns):
                 bt = [x for x in e.virtual_entities() if x.dxftype() in ("TEXT", "MTEXT")]
             except Exception:
                 bt = []
+            t0 = len(texts)
             if bt:
                 for x in bt:
                     raw = x.plain_text() if x.dxftype() == "MTEXT" else x.dxf.text
                     texts.append(Text(decode_text(raw), _text_pos(x), layer))
-                skip(t, "치수")
-                continue
-            txt = e.dxf.get("text", "")
-            if txt and txt not in ("<>", " "):
-                texts.append(Text(decode_text(txt), _xy(e.dxf.get("text_midpoint", (0, 0))), layer))
+            else:
+                txt = e.dxf.get("text", "")
+                if txt and txt not in ("<>", " "):
+                    texts.append(Text(decode_text(txt), _xy(e.dxf.get("text_midpoint", (0, 0))), layer))
+            # 적힌 값과 그려진 길이를 대조할 수 있게 치수의 정의점도 남긴다
+            shown = " ".join(x.text for x in texts[t0:]).strip()
+            if shown:
+                dt = int(e.dxf.get("dimtype", 0))
+                kind, g = dt & 7, lambda k: _xy(e.dxf.get(k, (0, 0)))
+                d = {"text": shown, "pos": g("text_midpoint"), "layer": layer}
+                if kind in (0, 1):
+                    d.update(type="lin" if kind == 0 else "aln", a=g("defpoint2"), b=g("defpoint3"), ang=math.radians(float(e.dxf.get("angle", 0))))
+                elif kind == 6:
+                    d.update(type="ord", org=g("defpoint"), feat=g("defpoint2"), xType=(dt & 64) == 64, rot=0.0)
+                elif kind == 3:
+                    d.update(type="dia", a=g("defpoint"), b=g("defpoint4"))
+                elif kind == 4:
+                    d.update(type="rad", a=g("defpoint"), b=g("defpoint4"))
+                if "type" in d:
+                    dims.append(d)
             skip(t, "치수")
             continue
         is_hidden = bool(HIDDEN_LAYER_RE.search(layer))
@@ -199,7 +217,7 @@ def read_sheet(doc, ignore_patterns):
                 skip(t, "숨은선")
             else:
                 items.append(it)
-    return Sheet(items, texts, skipped, hidden)
+    return Sheet(items, texts, skipped, hidden, dims)
 
 
 # ---------------------------------------------------------------- 투상도 나누기
@@ -354,7 +372,7 @@ NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*$")
 
 def find_scale(texts, views, warn, cli_scale=None):
     if cli_scale:
-        return cli_scale, "명령줄"
+        return cli_scale, "명령줄", None
     # 표제란 척도: '척도'·'SCALE'·'S=' 칸 옆의 '1 : 2'·'1/2', 또는 한 글에 'SCALE 1:2'·'S=1/2'
     title = None
     has_scale_word = any(SCALE_WORD_RE.search(t.text) for t in texts)
@@ -376,15 +394,14 @@ def find_scale(texts, views, warn, cli_scale=None):
     if title:
         cands.append(title)
     best = max(cands, key=lambda s: (score(s), s == title, s == 1.0))
+    # 표제란 척도와 치수 숫자가 맞지 않으면 (치수 기준 배율, 출처, 표제란 척도): 어느 쪽을 쓸지는 부르는 쪽이 고르게 한다
     if title and best != title and score(best) > score(title):
-        warn(f"표제란 척도(1:{title:g})와 치수 숫자가 맞지 않아 치수 기준 배율 {best:g}을 썼습니다.")
-        return best, "치수 대조"
+        return best, "치수 대조", title
     if title:
-        src = "표제란 척도"
         if nums and score(title) == 0:
             warn(f"표제란 척도 1:{title:g}를 썼지만 치수 숫자로 확인하지 못했습니다.")
-        return title, src
-    return best, ("치수 대조" if score(best) else "기본 1:1")
+        return title, "표제란 척도", title
+    return best, ("치수 대조" if score(best) else "기본 1:1"), None
 
 
 def pick_side(views, plan, front, first_angle):

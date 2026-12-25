@@ -110,3 +110,16 @@ def test_three_view(tmp_path, name, vol, tips):
     r = run(name, tmp_path)
     assert r["부피(mm3)"] == pytest.approx(vol + tips, rel=2e-4)
     assert not r["경고"] and not r["고르기"]
+
+
+# 선으로 된 PDF(웹 CAD 도면을 브라우저로 인쇄: 파선은 칠한 조각, 원은 베지어, 배율 7ppm 어긋남)
+def test_pdf_drawing(tmp_path):
+    r = run("web/web_block_back.pdf", tmp_path)
+    assert r["부피(mm3)"] == pytest.approx(263391.99 + 79.95, rel=2e-4)
+    assert not r["경고"] and not r["고르기"]
+
+
+def test_scanned_pdf_refused(tmp_path):
+    from dxf3d import ConvertError
+    with pytest.raises(ConvertError, match="스캔"):
+        run("web/scanned.pdf", tmp_path)
