@@ -54,6 +54,8 @@ def _tap_search(s):
     return None
 DRILL_RE = re.compile(r"드릴|기초\s*구멍|밑\s*구멍|DRILL|TAP\s*DRILL|下穴", re.I)
 TAPWORD_RE = re.compile(r"탭|TAP", re.I)
+# 왼나사: CAM 탭 사이클은 오른나사만 내므로 알린다
+LH_RE = re.compile(r"(^|[^A-Za-z])LH([^A-Za-z]|$)|왼\s*나사|좌\s*나사|LEFT[-\s]*HAND", re.I)
 COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75, "M14": 2.0, "M16": 2.0, "M20": 2.5, "M24": 3.0}
 # 탭 기초 구멍(보통 나사, 웹 CAD 구멍 마법사·CAM과 같은 값). 없는 크기는 지름 − 피치
 TAP_DRILL = {"M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0, "M8": 6.8, "M10": 8.5, "M12": 10.2, "M16": 14.0}
@@ -94,6 +96,7 @@ class Note:
     through: bool = False
     drill: float | None = None
     drill_depth: float | None = None
+    lh: bool = False                  # 왼나사
 
 
 def parse_thickness(texts):
@@ -135,7 +138,8 @@ def parse_notes(texts, warn):
             notes.append(Note("tap", s, None if tthru else (float(dd.group(1)) if dd else None),
                               count=int(tm.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0), size=size, pitch=pitch,
                               tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
-                              drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None))
+                              drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None,
+                              lh=bool(LH_RE.search(s))))
             continue
         # 기초 구멍 줄만 따로 적힌 경우('드릴 Ø5 깊이 15'): 가까운 탭 줄에 붙인다(parse_notes_at에서)
         if hole and DRILL_RE.search(s):

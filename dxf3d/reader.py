@@ -10,7 +10,7 @@ from ezdxf import path as ezpath
 from .geom2d import Edge, circle_edges
 
 DEFAULT_IGNORE = [r"^DIM", r"^CENTER", r"^HIDDEN", r"^HID", r"^TEXT", r"^HATCH", r"^DEFPOINTS$",
-                  r"^BORDER", r"^FRAME", r"^TITLE", r"^PHANTOM", r"^THREAD", r"나사\s*표시",
+                  r"^BORDER", r"^FRAME", r"^TITLE", r"^PHANTOM",
                   r"치수", r"중심", r"숨은", r"해치", r"문자", r"도곽", r"표제"]
 
 VIEW_NAMES = {

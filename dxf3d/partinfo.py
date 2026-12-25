@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .iso286 import fit_deviation
+
 NUM = r"(\d+(?:\.\d+)?)"
 DIA_TOL = re.compile(r"Ø\s*" + NUM + r"\s*(?:([A-Za-z]{1,2}\d{1,2})(?![\d.A-Za-z])|\(?\s*(±\s*\d+(?:\.\d+)?)|\(?\s*([+-]\s*\d+(?:\.\d+)?)\s*[/ ,]\s*([+-]?\s*\d+(?:\.\d+)?)(?![\d.]))")
 LEN_TOL = re.compile(r"^\s*" + NUM + r"\s*(?:(±\s*\d+(?:\.\d+)?)|([+-]?\s*\d+(?:\.\d+)?)\s*/\s*([+-]?\s*\d+(?:\.\d+)?))\s*$")
@@ -63,6 +65,11 @@ def _value_of(texts, t):
     return None
 
 
+def _fmt_dev(v):
+    r = round(v, 4)
+    return ("+" if r > 0 else "") + f"{r:g}"
+
+
 def read_part_info(texts, warn=lambda s: None):
     fits, len_tols, rough, treat = [], [], [], []
     gentol = name = material = None
@@ -85,6 +92,15 @@ def read_part_info(texts, warn=lambda s: None):
                 code = m.group(2)
                 if re.fullmatch(r"[A-Za-z]{1,2}\d{1,2}", code) and not re.match(r"(M|DP|R|C|T|EA|PC)", code, re.I):
                     put_fit("hole" if code[0].isupper() else "shaft", d, code, s)
+                    # 등급 뒤 괄호 숫자(H7(+0.021/0))가 그 등급의 표 값과 다르면 글 하나가 틀린 것
+                    br = re.match(r"^\s*\(\s*([+-]?\s*\d*\.?\d+)\s*[/ ,]\s*([+-]?\s*\d*\.?\d+)\s*\)", s[m.end():])
+                    dev = fit_deviation(d, code) if br else None
+                    if dev:
+                        a, b = _num(br.group(1)), _num(br.group(2))
+                        up, lo = max(a, b), min(a, b)
+                        if abs(up - dev[0]) > 0.0015 or abs(lo - dev[1]) > 0.0015:
+                            warn(f"'{s.strip()}': {code} 등급의 Ø{d:g} 공차는 {_fmt_dev(dev[0])}/{_fmt_dev(dev[1])}인데 괄호에는 "
+                                 f"{_fmt_dev(up)}/{_fmt_dev(lo)}로 적혀 있습니다. 등급과 숫자 중 어느 쪽이 맞는지 확인해 주세요.")
             elif m.group(3):
                 put_fit("shaft" if shaft else "hole", d, _clean(m.group(3)), s)
             elif m.group(4):
