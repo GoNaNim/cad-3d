@@ -67,6 +67,7 @@ class Face:
     boss: float = 0.0               # 윗면 위로 솟은 높이
     island_h: float | None = None   # 포켓 바닥에서 솟은 높이
     csk: bool = False
+    csk_angle: float = 90.0
     entry: float = 0.0              # 보스 안 구멍: 보스 윗면에서 시작
     from_note: bool = False
     tap: dict | None = None         # 탭: {size, pitch, tap_depth, note}
@@ -403,10 +404,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     # 선으로 그린 표(구멍표 등)는 투상도가 아니다
     views = [v for v in views if not is_grid_table(v, sheet.texts)]
     label_views(views, texts, warn)
-    plan, front = pick_plan_front(views, texts, warn)
+    plan, front, first_angle = pick_plan_front(views, texts, warn)
     if plan is None:
         raise ConvertError("평면도를 찾지 못했습니다.")
-    first_angle = any(re.search(r"1\s*각법|FIRST\s*ANGLE", t.text, re.I) for t in texts)
     side_view, side_kind = pick_side(views, plan, front, first_angle)
     s, s_src, title_s = find_scale(texts, views, warn, scale)
     # ---- 적힌 치수 ↔ 그려진 길이(치수 개체가 있을 때): 척도 확인, 치수만 고친 곳 찾기
@@ -466,6 +466,12 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     # ---- 두께
     t_text = parse_thickness(texts)
+    # 정면도가 단면도(아래에 '단면 A-A' 이름표)면 자른 면 앞쪽 형상이 빠져 있다: 그대로 읽되 꼭 확인하게 알린다
+    if front is not None and any(re.match(r"^\s*(단면|SECTION)\s*[A-Z]\s*[-–]\s*[A-Z]\s*$", t.text, re.I) and
+                                 front.bbox[0] - 5 <= t.pos[0] <= front.bbox[2] + 5 and front.bbox[1] - 25 < t.pos[1] < front.bbox[1]
+                                 for t in texts):
+        warn("정면도가 단면도입니다. 자른 면 앞쪽 형상은 정면도에 보이지 않아, 정면도 외형으로 읽은 두께·단·보스가 다를 수 있습니다. "
+             "측면도·평면도와 견줘 확인해 주세요.")
     t_front = _r(front.h * s) if front is not None else None
     t_layer = None
     for comp, oc in top.roots:
@@ -736,10 +742,12 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 f.island_h, f.source = n.height, f"주기 '{n.text}'"
                 continue
             if n.kind == "csk":
-                # 접시 자리 깊이(90°): (접시 지름 − 안쪽 구멍 지름)/2. 안쪽 구멍은 따로 구멍 주기로 정한다
+                # 접시 자리 깊이: (접시 지름 − 안쪽 구멍 지름)/2 ÷ tan(각도/2) (90°면 반지름 차). 안쪽 구멍은 따로 구멍 주기로 정한다
                 inner = next((x for x in faces if x is not f and x.kind == "원" and x.g is f.g and x.dia < f.dia
                               and math.dist(x.center, f.center) < 1e-3), None)
-                f.csk, f.depth, f.source = True, _r((f.dia - (inner.dia if inner else 0)) / 2), f"주기 '{n.text}'"
+                ang = getattr(n, "angle", None) or 90.0
+                f.csk, f.csk_angle, f.source = True, ang, f"주기 '{n.text}'"
+                f.depth = _r((f.dia - (inner.dia if inner else 0)) / 2 / math.tan(math.radians(ang / 2)))
                 if inner is None:
                     warn(f"접시 {f.label()} 안쪽 구멍을 찾지 못했습니다.")
                 continue
@@ -1154,12 +1162,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             if thru:
                 d = top_z + 2 * E
             z0 = -E if thru else top_z - f.depth
-            if f.csk:                         # 90° 접시: 원뿔
+            if f.csk:                         # 접시: 원뿔(각도는 주기, 없으면 90°)
                 inner = next((x for x in faces if x is not f and x.kind == "원" and x.g is f.g and x.dia < f.dia
                               and math.dist(x.center, f.center) < 1e-3), None)
                 r0 = inner.dia / 2 if inner else 0.0
-                h = f.dia / 2 - r0
-                return cq.Solid.makeCone(r0, f.dia / 2 + E, h + E, cq.Vector(f.center[0], f.center[1], top_z - h), cq.Vector(0, 0, 1))
+                k = math.tan(math.radians(f.csk_angle / 2))
+                h = (f.dia / 2 - r0) / k
+                return cq.Solid.makeCone(r0, f.dia / 2 + E * k, h + E, cq.Vector(f.center[0], f.center[1], top_z - h), cq.Vector(0, 0, 1))
             if f.kind == "원" and (f.partial or not f.holes):   # 원은 잘린 조각이 아니라 온 원으로 깎는다
                 return cq.Solid.makeCylinder(f.dia / 2, d, cq.Vector(f.center[0], f.center[1], z0))
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, z0), cq.Vector(0, 0, d))

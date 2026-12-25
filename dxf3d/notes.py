@@ -9,7 +9,7 @@
   단(턱) 폭 20 깊이 10                       → 바깥 윤곽에 붙은 폭 20 영역
   원형 보스 Ø16 높이 8                       → 윗면 위로 솟은 원기둥(두께는 정면도 높이 − 8)
   섬 Ø20 높이 10                             → 포켓 바닥에서 10 솟은 원(포켓 안)
-  접시 Ø13.2                                 → 90° 접시 자리(안쪽 구멍은 따로 구멍 주기)
+  접시 Ø13.2 / 접시 Ø13.6×82°                → 접시 자리(각도 없으면 90°, 안쪽 구멍은 따로 구멍 주기)
 구멍·포켓 주기 깊이는 그 형상이 시작하는 면(포켓·단 바닥)부터 잰다.
 """
 from __future__ import annotations
@@ -74,6 +74,7 @@ class Note:
     cbore: bool = False
     back: bool = False   # (뒤쪽): 투상도 반대쪽 면에서
     at: str | None = None
+    angle: float = 90.0  # 접시 각도
     explained: bool = False
     # 탭
     size: str = ""
@@ -130,7 +131,10 @@ def parse_notes(texts, warn):
             notes.append(Note("drill", s, None if (thru and not d) else (float(d.group(1)) if d else None), dia=float(hole.group(2))))
             continue
         if hole and CSK_RE.search(s) and not d:
-            notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0)))
+            # 접시 각도: '×82°'·'82%%d'·'82도'(없으면 90°)
+            ang = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|%%d|도)", s, re.I)
+            a = float(ang.group(1)) if ang and 30 < float(ang.group(1)) < 150 else 90.0
+            notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0), angle=a))
             continue
         if not (d or thru):
             continue

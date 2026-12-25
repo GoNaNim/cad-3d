@@ -8,7 +8,7 @@ NUM = r"(\d+(?:\.\d+)?)"
 DIA_TOL = re.compile(r"Ø\s*" + NUM + r"\s*(?:([A-Za-z]{1,2}\d{1,2})(?![\d.A-Za-z])|\(?\s*(±\s*\d+(?:\.\d+)?)|\(?\s*([+-]\s*\d+(?:\.\d+)?)\s*[/ ,]\s*([+-]?\s*\d+(?:\.\d+)?)(?![\d.]))")
 LEN_TOL = re.compile(r"^\s*" + NUM + r"\s*(?:(±\s*\d+(?:\.\d+)?)|([+-]?\s*\d+(?:\.\d+)?)\s*/\s*([+-]?\s*\d+(?:\.\d+)?))\s*$")
 GENTOL = re.compile(r"(?:KS\s*B\s*ISO\s*2768|ISO\s*2768|KS\s*B\s*0412)\s*[-–]?\s*([fmcvFMCV]|정밀|중간|거친|아주\s*거친)?")
-GENTOL_LABEL = re.compile(r"^\s*(일반\s*공차|보통\s*공차|GENERAL\s*TOL(?:ERANCE)?S?|UNSPECIFIED\s*TOL(?:ERANCE)?S?)\s*:?\s*", re.I)
+GENTOL_LABEL = re.compile(r"^\s*(일반\s*공차|보통\s*공차|GENERAL\s*TOL(?:ERANCE)?S?\.?|UNSPECIFIED\s*TOL(?:ERANCE)?S?\.?)\s*:?\s*", re.I)
 NAME_LABEL = re.compile(r"^\s*(품\s*명|부품\s*명|PART\s*NAME|NAME|TITLE)\s*:?\s*$", re.I)
 MAT_LABEL = re.compile(r"^\s*(재\s*질|재\s*료|MATERIAL|MAT'?L)\s*:?\s*$", re.I)
 
@@ -33,6 +33,32 @@ def _right_of(texts, t):
         if dx < bd:
             bd, best = dx, u
     return best
+
+
+# 표제란 라벨로 쓰이는 글(값으로 잘못 읽지 않게)
+ANY_LABEL = re.compile(r"^\s*(품\s*명|부품\s*명|PART\s*NAME|NAME|TITLE|재\s*질|재\s*료|MATERIAL|MAT'?L|척도|축척|SCALE|투상법?|PROJ(?:ECTION)?|"
+                       r"도\s*번|도면\s*번호|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|수량|QTY|날짜|일자|DATE|단위|UNIT|작성|설계|DRAWN|DESIGNED|"
+                       r"검토|검도|CHECKED|승인|APPROVED|개정|REV(?:ISION)?|회사|COMPANY|일반\s*공차|보통\s*공차|GENERAL\s*TOL\S*|"
+                       r"무게|중량|WEIGHT|표면\s*처리|열\s*처리|FINISH|TREATMENT)\s*\.?\s*:?\s*$", re.I)
+
+
+def _value_of(texts, t):
+    """라벨의 값: 같은 줄 오른쪽 칸, 또는 같은 칸 아래(라벨을 칸 위에 작게 적는 양식). 라벨이 아닌 쪽, 둘 다면 오른쪽."""
+    r = _right_of(texts, t)
+    b, bd = None, float("inf")
+    for u in texts:
+        if u is t or not u.text.strip():
+            continue
+        dy, dx = t.pos[1] - u.pos[1], u.pos[0] - t.pos[0]
+        if dy < 1 or dy > 9 or dx < -2 or dx > 8:
+            continue
+        if dy < bd:
+            bd, b = dy, u
+    if r and not ANY_LABEL.search(r.text):
+        return r
+    if b and not ANY_LABEL.search(b.text):
+        return b
+    return None
 
 
 def read_part_info(texts, warn=lambda s: None):
@@ -70,15 +96,17 @@ def read_part_info(texts, warn=lambda s: None):
     for t in texts:
         if GENTOL_LABEL.search(t.text):
             rest = GENTOL_LABEL.sub("", t.text).strip()
-            v = rest or ((_right_of(texts, t) or type("x", (), {"text": ""})).text)
+            if not re.search(r"[\dA-Za-z가-힣±]", rest):
+                rest = ""                       # 남은 것이 점·괄호뿐이면 값이 아니다
+            v = rest or ((_value_of(texts, t) or type("x", (), {"text": ""})).text)
             if v and not gentol:
                 gentol = v.strip()
         elif NAME_LABEL.search(t.text) and not name:
-            v = _right_of(texts, t)
-            if v and not NAME_LABEL.search(v.text) and not MAT_LABEL.search(v.text):
+            v = _value_of(texts, t)
+            if v:
                 name = v.text.strip()
         elif MAT_LABEL.search(t.text) and not material:
-            v = _right_of(texts, t)
-            if v and not MAT_LABEL.search(v.text) and not re.search(r"수량|QTY", v.text, re.I):
+            v = _value_of(texts, t)
+            if v:
                 material = v.text.strip()
     return {"fits": fits, "len_tols": len_tols, "gentol": gentol, "name": name, "material": material}
