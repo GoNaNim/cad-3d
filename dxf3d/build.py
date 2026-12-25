@@ -1485,6 +1485,14 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                     from_bottom += 1
                 continue
             looked += 1
+            # 관통: 벽이 끝난 높이 바로 아래가 그 투상도의 외형 밖이면(그 열 아래에 살이 없음) 거기까지가 관통이다(매달린 판·ㄱ자 귀)
+            if f.depth == THRU:
+                so = next((o for sd, _, o in sil if sd == ("front" if ax == 0 else "right")), None)
+                if so is not None:
+                    for z in list(walls[0]):
+                        if z > 0.35 and all(any(_cl(u, z) for u in w) for w in walls) and all(
+                                not point_in_poly((u, z - 0.3), so.poly) for u in (a0 + 0.1, (a0 + a1) / 2, a1 - 0.1)):
+                            want.append(_r(z))
             # 윗면 자리와 같은 폭의 숨은 벽이 바닥에서 따로 올라와 있으면(위·아래 같은 자리)
             if f.kind == "원" and f.depth != THRU:
                 b0, b1 = bottom_wall(ls, a0), bottom_wall(ls, a1)
@@ -1550,6 +1558,16 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             continue
         common = [z for z in walls[0] if z > 0.05 and all(any(_cl(u, z) for u in w) for w in walls)]
         if f.depth == THRU:
+            # 벽 끝 바로 너머가 다른 투상도의 외형 밖이면(그 줄에 살이 없음) 거기까지가 관통이다
+            so = next((o for sd, _, o in sil if sd == ("right" if along_x else "front")), None)
+            if f.kind == "원":
+                zs = (f.center[1] - f.dia / 2 + 0.1, f.center[1], f.center[1] + f.dia / 2 - 0.1)
+            else:
+                yy = [p[1] for p in f.cycle.poly]
+                zs = (min(yy) + 0.1, (min(yy) + max(yy)) / 2, max(yy) - 0.1)
+            if so is not None and any(c < full - 0.35 and all(not point_in_poly((ent + dr * (c + 0.3), z), so.poly) for z in zs)
+                                      for c in common):
+                continue
             # 관통: 벽 끝에 형상보다 넓은 면(세운 벽·판의 뒷면 선)이 있으면 그 판을 뚫은 것
             def back_face(z):
                 return any(abs(p[1] - q[1]) < 1e-3 and _cl((p[1] - ent) * dr, z) and min(p[0], q[0]) <= a0 - 1
