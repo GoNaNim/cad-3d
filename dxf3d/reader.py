@@ -596,7 +596,8 @@ def find_scale(texts, views, warn, cli_scale=None):
     extents = [x for v in views if v.name != "iso" for x in (v.w, v.h) if x > 1e-6]
 
     def score(s):
-        return sum(1 for n in nums if any(abs(x * s - n) <= 0.02 * max(1.0, n) for x in extents))
+        # 같은 숫자가 여러 번 적혀도 한 번으로 센다(우연히 맞는 누진 치수 하나가 표제란 척도를 이기지 않게)
+        return sum(1 for n in set(nums) if any(abs(x * s - n) <= 0.02 * max(1.0, n) for x in extents))
 
     # 촘촘한 대조(0.3%): 서로 다른 치수 숫자 몇 개가 이 배율로 투상도 크기와 맞는가
     uniq = list(dict.fromkeys(nums))

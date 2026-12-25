@@ -686,7 +686,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         return False
 
     def hits_of(n):
-        pool = bottom_faces if n.side == "bottom" else back_faces if n.back else [f for f in faces if not f.is_main]
+        # (뒤쪽): 붙은 투상도의 반대쪽. 평면도면 아랫면(평면도 숨은선), 옆 투상도면 뒤·왼쪽. 어느 쪽인지는 아래 '가장 가까운 투상도'로
+        pool = bottom_faces if n.side == "bottom" else (back_faces + bottom_faces) if n.back else [f for f in faces if not f.is_main]
         # (앞)·(오른쪽)·(왼쪽) 표시가 있으면 그 면의 형상만
         if n.at and n.at != "top" and not n.back and n.side != "bottom":
             pool = [f for f in pool if f.side == n.at]
@@ -716,6 +717,39 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         # 탭: 기초 구멍 지름 원이 없으면 바깥지름 원으로
         if n.kind == "tap" and not hits and getattr(n, "major", None):
             hits = [f for f in pool if f.kind == "원" and _num_close(f.dia, n.major) and not (f.boss or f.island_h is not None)]
+        # (뒤쪽) 구멍이 앞쪽 구멍과 같은 자리면 숨은 원이 보이는 원에 가려 그려지지 않는다: 옆 투상도의 같은 지름 보이는 원 자리를
+        # 반대쪽 면 구멍 후보로(개수가 주기와 맞을 때만)
+        if n.back and not hits and hole_like(n):
+            dias = [d for d in (n.dia, getattr(n, "major", None) if n.kind == "tap" else None) if d]
+            vis = [f for f in faces if f.side in OPPOSITE and f.view is not None and f.kind == "원" and any(_num_close(f.dia, d) for d in dias)]
+            if vis:
+                near_sd = min({f.side for f in vis}, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in vis if f.side == sd))
+                own = [f for f in vis if f.side == near_sd]
+                if not n.count or len(own) == n.count:
+                    for f in own:
+                        old = next((x for x in back_faces if x.side == OPPOSITE[f.side] and _num_close(x.dia, f.dia) and math.dist(x.center, f.center) < 0.05), None)
+                        if old is None:
+                            old = Face(-1, _Ring(math.pi * (f.dia / 2) ** 2), -1, None, OPPOSITE[f.side], f.view, kind="원", dia=f.dia,
+                                       center=tuple(f.center), size=(f.dia, f.dia), layer="VISIBLE", view_side=f.side)
+                            back_faces.append(old)
+                        hits.append(old)
+        # 단(턱) 주기 폭이 판 두께와 같으면 평면도 여러 칸이 맞는다: 정면·측면 외형에 그 깊이의 턱 선이 그 칸을 덮는 것만
+        if n.kind == "step" and n.depth is not None and len(hits) > 1:
+            z = T - n.depth
+
+            def cover(segs, a0, a1):
+                return any(abs(a[1] - b[1]) < 1e-3 and _num_close(a[1], z, 0.1) and min(a[0], b[0]) <= a0 + 0.05 and max(a[0], b[0]) >= a1 - 0.05 for a, b in (segs or []))
+
+            def shown(f):
+                if f.side != "top" or not f.cycle.poly:
+                    return False
+                xs = [p[0] for p in f.cycle.poly]
+                ys = [p[1] for p in f.cycle.poly]
+                return (cover(outlines.get("front"), min(xs), max(xs)) or cover(outlines.get("right"), min(ys), max(ys))
+                        or cover(outlines.get("left"), D - max(ys), D - min(ys)))
+            good = [f for f in hits if shown(f)]
+            if good and len(good) < len(hits):
+                hits = good
         sides = {f.side for f in hits}
         if len(sides) > 1:
             near = min(sides, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in hits if f.side == sd))
@@ -776,6 +810,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                     f.depth, f.source, f.from_note = n.depth, f"주기 '{n.text}'", True
                 else:
                     f.source = f"주기 '{n.text}'(기초 구멍 깊이 없음)"
+                if (f.side == "bottom" or f in back_faces) and f not in faces:
+                    faces.append(f)          # 아래·뒤에서 낸 탭도 만든다
                 continue
             d = THRU if n.depth is None else n.depth
             if f.depth is not None and f.source.startswith("주기") and f.depth != d:
@@ -829,7 +865,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     sil = []                                  # (side, reg, outer)
     for side, view, reg in side_regs:
         o = _largest_outer(reg)
-        if o is not None and len(o.hedges) > 4:
+        # 네모가 아닌 외형: 변이 넷보다 많거나, 넷이라도 호가 있으면(반원 끝 링크·기둥)
+        if o is not None and (len(o.hedges) > 4 or any(reg.g.edges[ei][2].kind == "arc" for ei, _ in o.hedges)):
             sil.append((side, reg, o))
     silhouettes = [VIEW_KO[x[0]] for x in sil]
 
@@ -1149,6 +1186,10 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         else:
             span = [(min(xs), max(xs)), (min(ys), max(ys))]
         want = [0.0] if f.depth == THRU else [_r(T - f.depth), _r(start_z - f.depth), _r(T - fl - f.depth)]
+        # 관통 구멍이 아래에서 낸 더 큰 자리(카운터보어 (뒤쪽)·(아래))와 같은 축이면 벽은 그 자리 윗면에서 끝난다
+        if f.depth == THRU and f.kind == "원":
+            want += [_r(b.depth) for b in faces if b.side == "bottom" and b.kind == "원" and b.dia > f.dia and b.depth
+                     and b.depth != THRU and math.dist(b.center, f.center) < 0.05]
         looked, ok_any, drawn = 0, False, set()
         for ls, ax in vw:
             if not ls:
