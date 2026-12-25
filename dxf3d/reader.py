@@ -123,6 +123,7 @@ def _text_pos(e):
 def read_sheet(doc, ignore_patterns):
     ign = [re.compile(p, re.I) for p in ignore_patterns]
     items, texts, skipped, hidden, dims, arrows, anno_lines = [], [], {}, [], [], [], []
+    anno_circles, tolerances = [], []
     # 선 종류로 가르기: 개체에 직접 붙은 선 종류, 없거나 BYLAYER면 레이어 표의 선 종류
     lt_hid = re.compile(r"HIDDEN|DASHED|^DASH|숨은|파선", re.I)
     lt_cen = re.compile(r"CENTER|CHAIN|DASHDOT|DASH.?DOT|PHANTOM|중심|쇄선", re.I)
@@ -158,6 +159,10 @@ def read_sheet(doc, ignore_patterns):
             al = t == "TEXT" and bool(e.dxf.get("halign", 0) or e.dxf.get("valign", 0))
             h = float(e.dxf.get("char_height" if t == "MTEXT" else "height", 0) or 0)
             texts.append(Text(decode_text(raw), _text_pos(e), layer, h, math.radians(float(e.dxf.get("rotation", 0) or 0)), al))
+            continue
+        if t == "TOLERANCE":
+            # AutoCAD 기하 공차 개체: GDT 글꼴 글자와 %%v 칸 나눔을 그대로 남겨 gdt.py가 읽는다
+            tolerances.append({"text": e.dxf.get("content", ""), "pos": _xy(e.dxf.get("insert", (0, 0)))})
             continue
         if t == "DIMENSION":
             # 치수 블록(*Dn)이 있으면 그 안의 글자가 화면에 보이는 그대로다
@@ -221,8 +226,10 @@ def read_sheet(doc, ignore_patterns):
             # 치수 레이어의 직선은 따로 남긴다(치수 개체가 없는 도면·PDF에서 치수 글과 치수선 길이를 견주어 척도를 맞춘다)
             if t == "LINE" and re.match(r"DIM", layer, re.I):
                 a, b = _xy(e.dxf.start), _xy(e.dxf.end)
-                if math.dist(a, b) > 1:
+                if math.dist(a, b) > 0.3:
                     anno_lines.append((a, b))
+            if t == "CIRCLE" and re.match(r"DIM", layer, re.I):
+                anno_circles.append({"c": _xy(e.dxf.center), "r": float(e.dxf.radius)})  # 기하 공차 기호(위치도·동심도 등)
             skip(t, "무시 레이어")
             continue
         edges = []
@@ -266,6 +273,8 @@ def read_sheet(doc, ignore_patterns):
     sh = Sheet(items, texts, skipped, hidden, dims)
     sh.arrows = arrows
     sh.anno_lines = anno_lines
+    sh.anno_circles = anno_circles
+    sh.tolerances = tolerances
     return sh
 
 
