@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import math
 import re
 from dataclasses import dataclass, field
@@ -72,6 +73,7 @@ class Face:
     entry: float = 0.0              # 보스 안 구멍: 보스 윗면에서 시작
     from_note: bool = False
     tap: dict | None = None         # 탭: {size, pitch, tap_depth, note}
+    xtap: dict | None = None        # 미터가 아닌 나사(유니파이·관용): 기초 구멍만 만들고 알림
     side_pocket: bool = False       # 옆 투상도 안쪽의 원 아닌 면(옆면 포켓 후보)
     view_side: str | None = None    # 뒤쪽 구멍: 숨은 원이 보인 투상도
     is_outline: bool = False
@@ -232,21 +234,26 @@ def regions(edges, gap, side, view):
 
 
 # ---------------------------------------------------------------- 3D 도우미
-def _wire(cycle, g, to3d):
+def _wire(cycle, g, to3d, sharpen=()):
     edges = []
     for ei, fwd in cycle.hedges:
         u, v, e = g.edges[ei]
         a, b = (g.verts[u], g.verts[v]) if fwd else (g.verts[v], g.verts[u])
         A, B = to3d(*a), to3d(*b)
-        if e.kind == "line":
+        if e.kind == "arc" and ei in sharpen:
+            # 윗모서리 필렛 자리: 1/4 호를 두 접선이 만나는 꼭짓점으로(세로 접선 끝의 가로 위치, 가로 접선 끝의 높이)
+            sd, tp = (a, b) if abs(a[1] - e.c[1]) < abs(b[1] - e.c[1]) else (b, a)
+            C = to3d(sd[0], tp[1])
+            edges += [cq.Edge.makeLine(A, C), cq.Edge.makeLine(C, B)]
+        elif e.kind == "line":
             edges.append(cq.Edge.makeLine(A, B))
         else:
             edges.append(cq.Edge.makeThreePointArc(A, to3d(*e.point(0.5)), B))
     return cq.Wire.assembleEdges(edges)
 
 
-def _prism(outer, holes, g, to3d, vec):
-    face = cq.Face.makeFromWires(_wire(outer, g, to3d), [_wire(h, g, to3d) for h in holes])
+def _prism(outer, holes, g, to3d, vec, sharpen=()):
+    face = cq.Face.makeFromWires(_wire(outer, g, to3d, sharpen), [_wire(h, g, to3d) for h in holes])
     return cq.Solid.extrudeLinear(face, vec)
 
 
@@ -329,7 +336,11 @@ def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, t
         f.depth = THRU if n.depth is None else n.depth
         f.source, f.from_note = f"주기 '{n.text}' (숨은선 깊이로 가림)", True
         if n.kind == "tap":
-            f.tap = {"size": n.size, "pitch": n.pitch, "tap_depth": None if n.through else n.tap_depth, "note": n.text}
+            tp = {"size": n.size, "pitch": n.pitch, "tap_depth": None if n.through else n.tap_depth, "note": n.text, "lh": n.lh}
+            if n.std:
+                f.xtap = {**tp, "std": n.std, "major": n.major}
+            else:
+                f.tap = tp
 
     def room(n):
         # 개수 표시가 없는 주기(예: "Ø5.5 깊이 4")는 구멍 하나로 본다. 카운터보어 줄은 개수를 윗줄에 적으므로 제한 없음
@@ -582,11 +593,11 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     # ---- 깊이: 주기 문자 (여러 투상도에 맞으면 주기와 가장 가까운 투상도)
     # 보스·섬·접시처럼 뜻이 좁은 주기를 먼저 대고, 그다음 구멍·포켓 주기를 댄다
     notes = parse_notes_at(texts, warn)
-    rank = {"boss": 0, "island": 0, "csk": 1, "hole": 2, "tap": 2, "rect": 3, "slot": 3, "step": 4}
+    rank = {"boss": 0, "island": 0, "csk": 1, "hole": 2, "tap": 2, "rect": 3, "slot": 3, "step": 4, "keyway": 5}
     # 탭은 기초 구멍 원(드릴 지름)으로 찾는다. 그 원이 없고 바깥지름(M6 → Ø6) 원만 있으면 그것으로
     for n in notes:
         if n.kind == "tap":
-            n.dia, n.major = n.drill, float(n.size[1:])
+            n.dia, n.major = n.drill, (n.major if n.std else float(n.size[1:]))
 
     def hole_like(n):
         return n.kind in ("hole", "tap")
@@ -642,7 +653,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 for n in ns:
                     n.pin, n.count, n.text, n.pos = p, 1, f"{lab} {n.text}", (plan.bbox[0], plan.bbox[1])
                     if n.kind == "tap":
-                        n.dia, n.major = n.drill, float(n.size[1:])
+                        n.dia, n.major = n.drill, (n.major if n.std else float(n.size[1:]))
                     notes.append(n)
     notes.sort(key=lambda n: rank[n.kind] - (0.5 if getattr(n, "pin", None) else 0))
 
@@ -671,8 +682,25 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         d = n.depth
         if d is None:
             return False
-        side = "back" if n.back else (n.at or "top")
+        side = "bottom" if getattr(n, "side", None) == "bottom" else "back" if n.back else (n.at or "top")
         side_seg = outlines.get("right") or outlines.get("left")
+        # 윗면·아랫면 턱은 바깥 끝에서 폭만큼 들어온 곳에 턱 선이 있어야 한다(옆면 턱의 폭은 방향이 정해져 있지 않아 보지 않음)
+        if n.width and n.width > 0 and side in ("top", "bottom"):
+            z0, z1 = (T - d, T) if side == "top" else (0.0, d)
+
+            def step_edge(sg):
+                # 정면·측면 외형에서: 끝에서 폭만큼 들어온 자리에, 턱 높이 띠를 걸친 세로선(턱 바닥에서 띠 절반 넘게)
+                if not sg:
+                    return False
+                us = [p[0] for ab in sg for p in ab]
+                e0, e1 = min(us), max(us)
+                return any(abs(a[0] - b[0]) < 1e-3 and (_num_close(a[0], e0 + n.width, 0.1) or _num_close(a[0], e1 - n.width, 0.1))
+                           and min(a[1], b[1]) <= z0 + 0.1 and max(a[1], b[1]) >= z0 + 0.5 * (z1 - z0) for a, b in sg)
+            if not step_edge(outlines.get("front")) and not step_edge(side_seg):
+                return False
+        # 아래에서 낸 턱: 정면·측면 외형에 바닥에서 깊이만큼 올라온 가로선(외형 자르기가 이미 깎는다)
+        if side == "bottom":
+            return has_line(outlines.get("front"), 1, d) or has_line(side_seg, 1, d)
         if side == "top":
             return has_line(outlines.get("front"), 1, T - d) or has_line(side_seg, 1, T - d)
         if side == "right":
@@ -717,6 +745,10 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         # 탭: 기초 구멍 지름 원이 없으면 바깥지름 원으로
         if n.kind == "tap" and not hits and getattr(n, "major", None):
             hits = [f for f in pool if f.kind == "원" and _num_close(f.dia, n.major) and not (f.boss or f.island_h is not None)]
+        # 미터가 아닌 나사: 어림한 기초 구멍과 그린 원이 조금 다를 수 있다. 바깥지름 − 2피치 ~ 바깥지름 사이 원
+        if n.kind == "tap" and n.std and not hits:
+            hits = [f for f in pool if f.kind == "원" and n.major - 2 * n.pitch - 0.05 <= f.dia < n.major - 0.05
+                    and not (f.boss or f.island_h is not None)]
         # (뒤쪽) 구멍이 앞쪽 구멍과 같은 자리면 숨은 원이 보이는 원에 가려 그려지지 않는다: 옆 투상도의 같은 지름 보이는 원 자리를
         # 반대쪽 면 구멍 후보로(개수가 주기와 맞을 때만)
         if n.back and not hits and hole_like(n):
@@ -754,6 +786,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if len(sides) > 1:
             near = min(sides, key=lambda sd: min(_dist_to_bbox(n.pos, f.view.bbox) for f in hits if f.side == sd))
             hits = [f for f in hits if f.side == near]
+        # (뒤쪽) 표시가 없어도 옆 투상도의 숨은 원만 지름이 맞으면(앞에서 보이지 않는 반대쪽 구멍) 그것으로. 개수가 맞을 때만
+        if not n.back and n.side != "bottom" and not hits and hole_like(n):
+            bk = [f for f in back_faces if f.kind == "원" and _num_close(f.dia, n.dia)]
+            if bk and len(bk) == (n.count or 1):
+                hits = bk
+                for f in bk:
+                    f.hidden_thru = True
         return hits
 
     # 같은 지름에 깊이가 다른 구멍 주기가 같은 원들에 걸리면, 원마다 어느 주기인지 정면·측면 숨은선으로 가른다
@@ -766,7 +805,103 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             any(f in hits and f.side == "top" for f in hits_of(m)) for m in notes)
 
     amb = []
+    # 정면·측면 외형(투상도 좌표 u 가로, z 세로)을 높이 z에서 가로로 자른 구간들
+    def spans_at(poly, z):
+        xs = []
+        for i in range(len(poly)):
+            a, b = poly[i], poly[(i + 1) % len(poly)]
+            if (a[1] <= z) != (b[1] <= z):
+                xs.append(a[0] + (z - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        xs.sort()
+        return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
+
+    # 아래 발 찾기: 정면도와 옆 투상도 외형 모두 맨 아래 높이 h 띠가 폭 Ø 하나뿐이고 그 위는 더 넓다
+    feet = []
+
+    def foot_of(n):
+        fv = next((x for x in side_regs if x[0] == "front"), None)
+        sv = next((x for x in side_regs if x[0] in ("right", "left")), None)
+        if not fv or not sv or not (n.dia and n.dia > 0) or not (n.height and n.height > 0):
+            return None
+        of, os_ = _largest_outer(fv[2]), _largest_outer(sv[2])
+        if of is None or os_ is None:
+            return None
+        # 위로 솟은 보스는 평면도에 늘 보이므로 아래 발만 찾는다
+        for at in ("bottom",):
+            zin, zout = n.height / 2, n.height + 0.05
+            c = []
+            for o in (of, os_):
+                a, b = spans_at(o.poly, zin), spans_at(o.poly, zout)
+                if len(a) != 1 or abs(a[0][1] - a[0][0] - n.dia) > 0.05:
+                    c.append(None)
+                    continue
+                if not any(u0 < a[0][0] - 0.05 and u1 > a[0][1] + 0.05 for u0, u1 in b):
+                    c.append(None)
+                    continue
+                c.append((a[0][0] + a[0][1]) / 2)
+            if c[0] is None or c[1] is None:
+                continue
+            cy = D - c[1] if sv[0] == "left" else c[1]
+            return {"at": at, "center": (_r(c[0]), _r(cy)), "dia": n.dia, "h": n.height, "text": n.text}
+        return None
+
+    # ---- 키홈: 구멍 둘레에 그린 홈(폭 W, 구멍 면에서 깊이 t)과 주기를 견준다. 모양은 그림대로, 깊이는 판 깊이로 쓰지 않는다
+    for n in [x for x in notes if x.kind == "keyway"]:
+        n.matched = 1
+        if not n.width > 0:
+            warn(f"키홈 주기 '{n.text}'의 폭을 읽지 못했습니다. 그림대로 만들었으니 키홈 크기를 확인해 주세요.")
+            continue
+        found = None
+        for f in faces:
+            if f.side != "top" or (f.kind == "원" and not f.partial):
+                continue
+            es = [f.g.edges[ei] for ei, _ in f.cycle.hedges]
+            arcs = [e for _, _, e in es if e.kind == "arc"]
+            lines = [(f.g.verts[u], f.g.verts[v]) for u, v, e in es if e.kind == "line"]
+            if not arcs:
+                continue
+
+            def _dir(l):
+                a, b = l
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                return ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+            arc = max(arcs, key=lambda e: e.r)
+            for i in range(len(lines)):
+                for j in range(i + 1, len(lines)):
+                    di, dj = _dir(lines[i]), _dir(lines[j])
+                    if abs(di[0] * dj[1] - di[1] * dj[0]) > 1e-3:
+                        continue
+                    nrm = (-di[1], di[0])
+                    gap = abs((lines[j][0][0] - lines[i][0][0]) * nrm[0] + (lines[j][0][1] - lines[i][0][1]) * nrm[1])
+                    if not _num_close(gap, n.width):
+                        continue
+                    end = next((l for l in lines if abs(_dir(l)[0] * di[0] + _dir(l)[1] * di[1]) < 1e-3
+                                and _num_close(math.dist(l[0], l[1]), n.width)), None)
+                    if end is None:
+                        continue
+                    d_end = abs((end[0][0] - arc.c[0]) * di[0] + (end[0][1] - arc.c[1]) * di[1])
+                    found = (f, arc.r, d_end)
+                    break
+                if found:
+                    break
+            if found:
+                break
+        if not found:
+            warn(f"키홈 주기 '{n.text}'에 맞는 홈(폭 {n.width:g})을 평면도에서 찾지 못했습니다. 키홈은 그림대로만 만들었으니 확인해 주세요.")
+            continue
+        t, al = _r(found[2] - found[1]), _r(found[2] + found[1])
+        if n.key_depth is not None and not _num_close(n.key_depth, t) and not _num_close(n.key_depth, al):
+            warn(f"키홈 '{n.text}': 그림의 홈은 구멍 면에서 깊이 {t:g}(구멍 반대편부터 {al:g})인데 주기는 {n.key_depth:g}입니다. "
+                 f"글과 그림 중 어느 쪽이 맞는지 확인해 주세요.")
+        else:
+            assumptions.append(f"키홈 '{n.text}': 그림대로 폭 {n.width:g}, 구멍 면에서 깊이 {t:g}로 만들었습니다(주기 깊이는 지름 방향).")
+    # 카운터보어(자리파기)는 깊이가 있어야 한다: '관통'이면 안쪽 구멍과 같아져 자리가 사라진다(글이 틀린 것)
     for n in notes:
+        if n.kind == "hole" and n.cbore and n.depth is None:
+            warn(f"'{n.text}': 카운터보어(자리파기)가 관통으로 적혀 있습니다. 관통이면 자리가 아니라 큰 구멍이 됩니다. 자리 깊이를 확인해 주세요.")
+    for n in notes:
+        if n.kind == "keyway":
+            continue
         hits = hits_of(n)
         if conflict(n, hits):
             amb.append((n, [f for f in hits if f.side == "top"]))
@@ -777,6 +912,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if not hits and n.kind == "step" and step_shown(n):
             n.matched, n.explained = 1, True
             continue
+        # 원형 보스가 평면도에 안 보이면(아래로 난 발): 정면·측면 외형의 맨 아래(또는 맨 위) 띠가 보스 지름·높이와 같으면 그 자리의 보스
+        if not hits and n.kind == "boss":
+            ft = foot_of(n)
+            if ft:
+                feet.append(ft)
+                n.matched = 1
+                continue
         if not hits:
             where = "평면도 숨은선" if n.side == "bottom" else "투상도"
             warn(f"주기 '{n.text}'에 맞는 형상을 {where}에서 찾지 못했습니다.")
@@ -801,9 +943,16 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 continue
             if n.kind == "tap":
                 # 탭: 드릴 깊이(기초 구멍)는 주기에서, 없으면 숨은선으로 찾거나 고르게 한다
-                f.tap = {"size": n.size, "pitch": n.pitch, "tap_depth": None if n.through else n.tap_depth, "note": n.text}
-                if f.dia != n.drill:
-                    f.dia = n.drill
+                tp = {"size": n.size, "pitch": n.pitch, "tap_depth": None if n.through else n.tap_depth, "note": n.text, "lh": n.lh}
+                # 미터가 아닌 나사는 탭 정보(구멍·CAM 탭 사이클)로 넘기지 않는다: 기초 구멍만 만들고 알린다
+                if n.std:
+                    f.xtap = {**tp, "std": n.std, "major": n.major}
+                    if _num_close(f.dia, n.major):
+                        f.dia = n.drill
+                else:
+                    f.tap = tp
+                    if f.dia != n.drill:
+                        f.dia = n.drill
                 if n.through:
                     f.depth, f.source, f.from_note = THRU, f"주기 '{n.text}'", True
                 elif n.depth is not None:
@@ -821,6 +970,52 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 f.depth, f.source, f.from_note = d, f"주기 '{n.text}'", True
             if (f.side == "bottom" or f in back_faces) and f not in faces:
                 faces.append(f)
+
+    # 아래 발이 있으면 발 밖의 아랫면은 발 높이만큼 위에 있다: 주기로 읽은 아래 자리 깊이는 그 면부터
+    for ft in feet:
+        if ft["at"] != "bottom":
+            continue
+        for f in faces:
+            if f.side != "bottom" or not f.from_note or not (f.depth and f.depth > 0) or f.depth == THRU:
+                continue
+            c = f.center if f.kind == "원" else _inner_point(f)
+            if c and math.hypot(c[0] - ft["center"][0], c[1] - ft["center"][1]) < ft["dia"] / 2:
+                continue
+            f.depth = _r(f.depth + ft["h"])
+            f.source += f" (발 {ft['h']:g} 위 아랫면부터)"
+        assumptions.append(f"주기 '{ft['text']}': 평면도에 안 보여 정면·측면 외형 맨 아래 띠로 자리를 찾았습니다(아래로 난 발).")
+
+    # 옆면 형상(주기 깊이)의 들어가는 면: 그 높이에서 옆 투상도 외형이 안쪽으로 들어가 있으면(아래 턱 등) 깊이는 그 면부터
+    # (파이썬은 바깥에서부터 깎으므로 깊이에 들어간 만큼을 더한다)
+    def _outer_of(sd):
+        r = next((x for x in side_regs if x[0] == sd), None)
+        return _largest_outer(r[2]) if r else None
+    fo_, so_r, so_l = _outer_of("front"), _outer_of("right"), _outer_of("left")
+    so_, so_left = (so_r, False) if so_r is not None else (so_l, so_l is not None)
+    for f in faces:
+        if f.side not in ("front", "back", "right", "left") or not f.from_note or not (f.depth and f.depth > 0) or f.depth == THRU:
+            continue
+        if f.kind != "원":                     # 웹과 같게: 중심이 있는 원(구멍·탭)만
+            continue
+        z = f.center[1]
+        off = 0.0
+        if f.side in ("front", "back"):
+            if so_ is None:
+                continue
+            sp = sorted(((D - b, D - a) if so_left else (a, b)) for a, b in spans_at(so_.poly, z))
+            if not sp:
+                continue
+            off = sp[0][0] if f.side == "front" else D - sp[-1][1]
+        else:
+            if fo_ is None:
+                continue
+            sp = sorted(spans_at(fo_.poly, z))
+            if not sp:
+                continue
+            off = sp[0][0] if f.side == "left" else W - sp[-1][1]
+        if off > 0.05:
+            f.depth = _r(f.depth + off)
+            f.source += f" (안으로 {_r(off):g} 들어간 면부터)"
 
     # 두께: 정면도 높이에 위로 솟은 보스가 들어 있으면 뺀다
     boss_max = max([f.boss for f in faces if f.boss] or [0.0])
@@ -897,6 +1092,18 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             return T
         return min([T] + [sil_top_at(x, _u_of(x[0], p)) for x in sil])
 
+    # 윗면 구멍·탭이 외형으로 낮아진 자리(정면·측면 외형의 단)에 있으면 그 낮은 면에서 시작한다
+    for f in faces:
+        if f.side != "top" or f.kind != "원" or not f.from_note or not (f.depth and f.depth > 0) or f.depth == THRU or f.entry or not sil:
+            continue
+        h = top.host_of.get(f.comp)
+        if h is not None and not h.is_main:
+            continue
+        lv = _r(level_of(f))
+        if 0.05 < lv < T - 0.05:
+            f.entry = _r(lv - T)
+            f.source += f" (외형 단 높이 {lv:g}에서)"
+
     raised = []                               # (face H, 깎을 깊이)
     for H in faces:
         if H.side != "top" or not (H.is_main or H.depth == 0 or H.depth is None) or not sil:
@@ -904,7 +1111,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         lv = _r(level_of(H))
         if not lv < T - 0.05:
             continue
-        kids = [P for P in faces if P.side == "top" and P is not H and top.host_of.get(P.comp) is H and not lowered(P)]
+        # 안쪽 면이 이 면보다 높으면(층층이 솟은 둥근 허브) 솟은 부분
+        kids = [P for P in faces if P.side == "top" and P is not H and top.host_of.get(P.comp) is H
+                and (not lowered(P) or level_of(P) > lv + 0.05)]
         if not kids:
             continue
         raised.append((H, _r(T - lv)))
@@ -912,6 +1121,54 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         for P in kids:
             if P.depth is None:
                 P.depth, P.source = 0.0, "외형으로 보아 솟은 부분"
+
+    # ---- 윗모서리 둥글림(필렛): 정면·측면 외형이 모두 맨 위 양 끝에서 같은 반지름 r의 1/4 호로 둥글고,
+    #      그 폭이 평면도에서 모서리가 둥근(R > r) 윗면 P와 같으면 P 둘레 윗모서리 필렛(웹과 같은 규칙)
+    top_fillet, sharpen = None, {}
+
+    def _top_arcs(x):
+        side, reg, o = x
+        out = []
+        for ei, _ in o.hedges:
+            iu, iv, e = reg.g.edges[ei]
+            if e.kind != "arc" or abs((e.a1 - e.a0) - math.pi / 2) > 0.01 or not _num_close(e.c[1], T - e.r):
+                continue
+            a, b = reg.g.verts[iu], reg.g.verts[iv]
+            tp = a if _num_close(a[1], T) else b if _num_close(b[1], T) else None
+            if tp is None:
+                continue
+            sd = b if tp is a else a
+            if not _num_close(sd[1], e.c[1]):
+                continue
+            out.append((ei, e.r, sd[0], sd[0] < e.c[0]))
+        return out
+    if len(sil) >= 2 and any(x[0] == "front" for x in sil) and any(x[0] != "front" for x in sil):
+        ta = [(x, _top_arcs(x)) for x in sil]
+        r0 = ta[0][1][0][1] if ta[0][1] else None
+        if r0 and all(len(a) == 2 and {t[3] for t in a} == {True, False} and all(abs(t[1] - r0) < 0.01 for t in a) for _, a in ta):
+            sx = sorted(t[2] for x, a in ta if x[0] == "front" for t in a)
+            xs_, as_ = next((x, a) for x, a in ta if x[0] != "front")
+            sy = sorted((D - t[2]) if xs_[0] == "left" else t[2] for t in as_)
+
+            def _bb(f):
+                p = f.cycle.poly
+                return min(q[0] for q in p), max(q[0] for q in p), min(q[1] for q in p), max(q[1] for q in p)
+            P = next((f for f in faces if f.side == "top" and f.kind != "원" and (f.is_main or f.depth == 0)
+                      and all(_num_close(u, w, 0.1) for u, w in zip(_bb(f), (sx[0], sx[1], sy[0], sy[1])))), None)
+            if P is not None:
+                he = [P.g.edges[ei] for ei, _ in P.cycle.hedges]
+                arcs = [e for _, _, e in he if e.kind == "arc"]
+                r = _r(r0)
+                if arcs and all(e.r > r + 0.05 for e in arcs):
+                    pts = [(_r((P.g.verts[iu][0] + P.g.verts[iv][0]) / 2), _r((P.g.verts[iu][1] + P.g.verts[iv][1]) / 2), T)
+                           for iu, iv, e in he if e.kind == "line"]
+                    top_fillet = {"r": r, "pts": pts}
+                    sharpen = {x[0]: {t[0] for t in a} for x, a in ta}
+                    assumptions.append(f"정면·측면 외형 맨 위 양 끝이 모두 R{r:g}이고 평면도 {P.label()}의 둥근 모서리와 이어져, "
+                                       f"{P.label()} 둘레 윗모서리를 R{r:g}로 둥글렸습니다(접선 모서리는 도면에 안 그림).")
+                elif not arcs:
+                    warn(f"정면·측면 외형 맨 위 양 끝이 R{r:g}로 둥근데 평면도 {P.label()}의 모서리는 각져 있습니다. 꼭짓점이 둘레 필렛인지 "
+                         f"두 방향 외형이 겹친 것인지 도면만으로는 모릅니다. 꼭짓점 모양을 확인해 주세요.")
 
     # ---- 리브·턱 짝짓기: 옆 투상도 외형 안의 면 S가 평면도 면 P와 같은 폭을 차지하고, P가 그 투상도 외형 때문에 낮아졌으면
     #      S 모양은 P의 범위에만 있다(리브). 외형으로 자른 본체에서 P 범위 밖의 S 부분을 깎아 낸다.
@@ -1071,6 +1328,19 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             warn(f"{f.label()}의 깊이를 투상도 숨은선으로 하나로 정하지 못했습니다("
                  + ", ".join(f"{nm} {'/'.join(dtxt(d) for d in ds)}" for ds, nm in seen) + "). 보고서 '고르기'에서 골라 주세요.")
             ask(f, f"{f.label()}: 투상도마다 깊이가 다르게 보입니다", [("관통" if d == THRU else f"깊이 {d:g}", d) for d in opts])
+    # '관통'인데 반대쪽 투상도에 숨은 원으로 그려졌으면 끝까지 뚫리지 않았다(뚫렸으면 보이는 원): 첫 벽만 뚫는다.
+    # 벽 깊이를 평면도 숨은선으로 못 재면 고르게 한다
+    for f in back_faces:
+        if not getattr(f, "hidden_thru", False) or f.depth != THRU:
+            continue
+        d = plan_depth(f)
+        full = D if f.side in ("front", "back") else W
+        if d is not None and d < full - 0.05:
+            f.depth = d
+            f.source += f" (관통: 첫 벽 {d:g}까지, 반대쪽은 숨은 원)"
+        else:
+            warn(f"{f.label()}: 주기는 관통인데 {VIEW_KO[f.view_side]}에 숨은 원으로 그려져 끝까지 뚫리지 않았습니다. 보고서 '고르기'에서 골라 주세요.")
+            ask(f, f"{f.label()}: 관통인데 반대쪽에서 숨은 원입니다", [("끝까지 관통", THRU), ("만들지 않음", 0.0)])
     # 깊이를 끝내 모르는 뒤쪽 숨은 원: 만들지 않고 고르게 한다
     for f in back_faces:
         if f.depth is None:
@@ -1102,7 +1372,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 return r
         return None
     for f in faces:
-        if f.side != "top" or f.kind != "원" or f.tap or f.partial:
+        if f.side != "top" or f.kind != "원" or f.tap or f.xtap or f.partial:
             continue
         ar = thread_arc(f)
         if not ar:
@@ -1173,6 +1443,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     def noted(f):
         return f.source.startswith("주기") and not re.search(r"고르기|가정|외형", f.source)
 
+    twins = []                                # 위 자리와 같은 자리의 아래 자리(숨은선으로 찾음)
     for f in faces:
         if (f.side != "top" or f.is_main or f.pending or f.depth in (None, 0) or f.boss or f.island_h or f.csk
                 or f.partial or not noted(f)):
@@ -1191,14 +1462,28 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             want += [_r(b.depth) for b in faces if b.side == "bottom" and b.kind == "원" and b.dia > f.dia and b.depth
                      and b.depth != THRU and math.dist(b.center, f.center) < 0.05]
         looked, ok_any, drawn = 0, False, set()
+        from_bottom, twin_h = 0, []
+
+        def bottom_wall(ls, x):
+            # 바닥(z=0)에서 올라온 벽 높이
+            g = [_r(max(e.p[1], e.q[1])) for e in ls if is_v(e) and abs(e.p[0] - x) < 0.05 and min(e.p[1], e.q[1]) < 0.05]
+            return max(g) if g else None
         for ls, ax in vw:
             if not ls:
                 continue
             a0, a1 = span[ax]
             walls = [w for w in (wall_ends(ls, a0, start_z), wall_ends(ls, a1, start_z)) if w]
             if not walls:
+                # 윗면에서 내려온 벽은 없고 바닥에서 주기 깊이만큼 올라온 벽만 있으면: 아래에서 낸 자리
+                b0, b1 = bottom_wall(ls, a0), bottom_wall(ls, a1)
+                if f.depth != THRU and b0 is not None and b1 is not None and _cl(b0, f.depth) and _cl(b1, f.depth):
+                    from_bottom += 1
                 continue
             looked += 1
+            # 윗면 자리와 같은 폭의 숨은 벽이 바닥에서 따로 올라와 있으면(위·아래 같은 자리)
+            if f.kind == "원" and f.depth != THRU:
+                b0, b1 = bottom_wall(ls, a0), bottom_wall(ls, a1)
+                twin_h.append(b0 if b0 is not None and b1 is not None and _cl(b0, b1) and 0.05 < b0 < start_z - f.depth - 0.05 else None)
             floors = {_r(e.p[1]) for e in ls if is_h(e) and 0.05 < e.p[1] < start_z - 0.05
                       and min(e.p[0], e.q[0]) <= a0 + 0.05 and max(e.p[0], e.q[0]) >= a1 - 0.05}
 
@@ -1210,8 +1495,21 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             for z in walls[0]:
                 if z < start_z - 0.05 and all(any(_cl(u, z) for u in w) for w in walls):
                     drawn.add(THRU if z < 0.05 else _r(T - z if f.depth == THRU else T - fl - z))
+        if not looked and from_bottom and f.kind == "원":
+            f.side = "bottom"
+            f.source += " (숨은선이 바닥에서 올라옴: 아래에서)"
+            assumptions.append(f"{f.label()}: 주기에 (아래) 표시가 없지만 숨은선이 바닥에서 깊이 {f.depth:g}까지 올라와 아래에서 낸 자리로 읽었습니다.")
+            continue
+        if (twin_h and all(h_ is not None and _cl(h_, twin_h[0]) for h_ in twin_h)
+                and not any(b.side == "bottom" and b.kind == "원" and _cl(b.dia, f.dia) and math.dist(b.center, f.center) < 0.05 for b in faces + twins)):
+            tw = copy.copy(f)
+            tw.side, tw.depth, tw.tap, tw.from_note = "bottom", twin_h[0], None, False
+            tw.source = f"정면·측면 숨은선(바닥에서 {twin_h[0]:g} 올라옴)"
+            twins.append(tw)
+            assumptions.append(f"{f.label()}: 아래에도 같은 자리가 깊이 {twin_h[0]:g}로 숨은선에 그려져 있어(평면도에서는 위 원과 겹침) 아래 자리도 만들었습니다.")
         if looked and not ok_any:
             ask_drawn(f, drawn)
+    faces.extend(twins)
 
     plan_lines = plan_hid + [e for e in place(plan, plan.edges) if e.kind == "line"]
     for f in faces:
@@ -1256,11 +1554,46 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         ask_drawn(f, {THRU if z >= full - 0.05 else z for z in common})
 
     # 탭 크기 글과 그린 기초 구멍 지름이 맞는지(M8에 Ø6.8 …). 크게 다르면 글이나 그림 하나가 틀린 것
+    # 미터가 아닌 나사: 기초 구멍만 만들고, 나사는 넘기지 않았다고 알린다(주기마다 한 번)
+    x_seen = set()
     for f in faces:
-        if not f.tap or f.kind != "원" or f.tap.get("note") == "나사 표시(3/4 원호)":
+        x = f.xtap
+        if not x:
+            continue
+        if x["note"] not in x_seen:
+            x_seen.add(x["note"])
+            dep = "관통" if f.depth == THRU else "깊이 모름" if f.depth is None else f"깊이 {f.depth:g}"
+            warn(f"'{x['note']}'은 {x['std']} 나사({x['size']}, 바깥지름 Ø{round(x['major'], 2):g}, 피치 {round(x['pitch'], 3):g})입니다. "
+                 f"이 프로그램의 탭 정보는 미터 나사만 넘기므로 기초 구멍(Ø{f.dia:g}, {dep})만 만들고 나사는 넘기지 않았습니다. 탭 공구와 가공은 따로 정해 주세요.")
+            if f.dia >= x["major"] - 0.05 or f.dia < x["major"] - 2 * x["pitch"] - 0.05:
+                warn(f"{x['size']} ({f.label()}): 그린 기초 구멍 Ø{f.dia:g}가 이 나사(바깥지름 Ø{round(x['major'], 2):g})의 기초 구멍으로 맞지 않습니다. "
+                     f"나사 크기와 구멍 지름을 확인해 주세요.")
+            if x["tap_depth"] and f.depth not in (None, THRU) and x["tap_depth"] > f.depth + 1e-6:
+                warn(f"{x['size']} ({f.label()}): 나사 깊이 {x['tap_depth']:g}가 기초 구멍 깊이 {f.depth:g}보다 깊습니다. 주기를 확인해 주세요.")
+        if f.depth is None:
+            td, opts = x["tap_depth"], [("관통", THRU)]
+            if td:
+                extra = _r(max(3, 0.5 * x["major"] + 2))
+                opts.insert(0, (f"나사 깊이 {td:g} + {extra:g} (보통 여유)", _r(td + extra)))
+            opts.append(("깊이 직접 넣기", None))
+            ask(f, f"{x['size']}: 기초 구멍(Ø{f.dia:g}) 깊이가 도면에 없습니다", opts)
+    lh_seen = set()
+    for f in faces:
+        if not f.tap:
+            continue
+        # 왼나사: CAM 탭 사이클은 오른나사(M03)만 낸다. 말없이 오른나사가 되지 않게 알린다
+        if f.tap.get("lh") and f.tap["note"] not in lh_seen:
+            lh_seen.add(f.tap["note"])
+            warn(f"탭 {f.tap['size']} '{f.tap['note']}'은 왼나사(LH)입니다. 이 프로그램의 탭 가공은 오른나사로만 나오므로 왼나사 탭·역회전(M04) 사이클로 따로 확인해 주세요.")
+        # 나사 깊이가 기초 구멍(드릴)보다 깊으면 글이 틀린 것
+        td = f.tap.get("tap_depth")
+        if td and f.depth not in (None, THRU) and td > f.depth + 1e-6:
+            warn(f"탭 {f.tap['size']} ({f.label()}): 나사 깊이 {td:g}가 기초 구멍 깊이 {f.depth:g}보다 깊습니다. 주기를 확인해 주세요.")
+        if f.kind != "원" or f.tap.get("note") == "나사 표시(3/4 원호)":
             continue
         std = tap_drill_of(f.tap["size"], f.tap["pitch"])
-        if abs(f.dia - std) > max(0.6, 0.1 * std) or f.dia >= float(f.tap["size"][1:]):
+        # 기초 구멍 ≈ 호칭 − 피치(가는 나사 M6×0.5는 Ø5.5). 0.15까지는 같게 본다
+        if abs(f.dia - std) > max(0.15, 0.02 * std) or f.dia >= float(f.tap["size"][1:]):
             warn(f"탭 {f.tap['size']} ({f.label()}): 그린 기초 구멍 Ø{f.dia:g}가 이 탭의 보통 기초 구멍 Ø{std:g}와 많이 다릅니다. 탭 크기와 구멍 지름을 확인해 주세요.")
 
     # ---- 남은 것: 가정 또는 경고
@@ -1309,13 +1642,16 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     for comp, oc in top.roots:
         body = _prism(oc, [], top.g, lambda u, v: cq.Vector(u, v, 0), cq.Vector(0, 0, T))
         for side, reg, outer in sil:
+            sh = sharpen.get(side, ())
             if side == "front":
-                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(u, -1, v), cq.Vector(0, D + 2, 0))
+                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(u, -1, v), cq.Vector(0, D + 2, 0), sh)
             elif side == "right":
-                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(-1, u, v), cq.Vector(W + 2, 0, 0))
+                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(-1, u, v), cq.Vector(W + 2, 0, 0), sh)
             else:
-                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(-1, D - u, v), cq.Vector(W + 2, 0, 0))
+                tool = _prism(outer, [], reg.g, lambda u, v: cq.Vector(-1, D - u, v), cq.Vector(W + 2, 0, 0), sh)
             body = body.intersect(tool)
+            if sh:                            # 각지게 만든 꼭짓점 옆의 한 평면 조각들을 하나로(필렛이 걸리게)
+                body = body.clean()
         for side, reg, S, o0, o1, span in ribs:
             for a, d in ((-1.0, o0 + 1), (o1, span - o1 + 1)):
                 if d < 1.01:
@@ -1330,6 +1666,19 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         for H, dep in raised:
             if H.comp == comp or top.host_of.get(H.comp) is not None:
                 body = body.cut(_prism(H.cycle, H.holes, top.g, lambda u, v: cq.Vector(u, v, T - dep), cq.Vector(0, 0, dep + 1)))
+        if top_fillet:                        # 윗모서리 둥글림: 외형·솟은 부분 뒤, 포켓·구멍 앞
+            pts = [cq.Vector(*p) for p in top_fillet["pts"]]
+            sel = [e for e in body.Edges() if any(e.distance(cq.Vertex.makeVertex(p.x, p.y, p.z)) < 1e-3 for p in pts)]
+            if sel:
+                body = body.fillet(top_fillet["r"], sel)
+        for ft in feet:                       # 아래(위)로 난 원형 발: 외형 자르기가 남긴 네모 발을 둥글게
+            cx, cy = ft["center"]
+            if not point_in_poly((cx, cy), oc.poly):
+                continue
+            z0 = 0.0 if ft["at"] == "bottom" else T - ft["h"]
+            r = ft["dia"] / 2
+            box = cq.Solid.makeBox(2 * r + 0.002, 2 * r + 0.002, ft["h"], cq.Vector(cx - r - 0.001, cy - r - 0.001, z0))
+            body = body.cut(box).fuse(cq.Solid.makeCylinder(r, ft["h"], cq.Vector(cx, cy, z0)))
         for f in faces:                       # 보스: 윗면 위로 원기둥
             if f.boss and f.side == "top" and f.comp != comp and (top.host_of.get(f.comp) is None or top.host_of.get(f.comp).comp == comp):
                 body = body.fuse(cq.Solid.makeCylinder(f.dia / 2, f.boss + E, cq.Vector(f.center[0], f.center[1], T - E)))
@@ -1353,7 +1702,11 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 h = (f.dia / 2 - r0) / k
                 return cq.Solid.makeCone(r0, f.dia / 2 + E * k, h + E, cq.Vector(f.center[0], f.center[1], top_z - h), cq.Vector(0, 0, 1))
             if f.kind == "원" and (f.partial or not f.holes):   # 원은 잘린 조각이 아니라 온 원으로 깎는다
-                return cq.Solid.makeCylinder(f.dia / 2, d, cq.Vector(f.center[0], f.center[1], z0))
+                cyl = cq.Solid.makeCylinder(f.dia / 2, d, cq.Vector(f.center[0], f.center[1], z0))
+                # 잘린 원인데 윤곽이 원 밖으로 나가면(구멍에 붙은 키홈·홈): 밖으로 나간 부분도 윤곽 그대로 같은 깊이로
+                if f.partial and any(math.dist(p, f.center) > f.dia / 2 + 0.01 for p in f.cycle.poly):
+                    return cyl.fuse(_prism(f.cycle, [], f.g, lambda u, v: cq.Vector(u, v, z0), cq.Vector(0, 0, d)))
+                return cyl
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, z0), cq.Vector(0, 0, d))
         if f.side == "bottom":
             return _prism(f.cycle, f.holes, f.g, lambda u, v: cq.Vector(u, v, -E), cq.Vector(0, 0, d))
@@ -1381,7 +1734,17 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     if not shape.isValid():
         warn("만들어진 솔리드가 유효성 검사를 통과하지 못했습니다.")
 
-    part_info = {**read_part_info(texts, warn), **read_gdt(sheet)}  # 기하 공차·데이텀은 측정할 것으로 넘긴다
+    part_info = {**read_part_info(texts, warn), **read_gdt(sheet, warn)}  # 기하 공차·데이텀은 측정할 것으로 넘긴다
+    # 축 등급(소문자 h7·g6)이 깎아 낸 구멍 지름에만 맞으면(같은 지름의 외형·보스가 없음) 구멍에 축 공차를 적은 것: 알린다
+    for fz in part_info.get("fits") or []:
+        if fz["kind"] != "shaft":
+            continue
+        same_d = [f for f in faces if f.kind == "원" and abs(f.dia - fz["d"]) < 0.05]
+        shaft_like = (any(f.is_main or f.boss or f.depth == 0 for f in same_d)
+                      or any(abs(ft["dia"] - fz["d"]) < 0.05 for ft in feet))
+        if not shaft_like and any(f.depth and f.depth > 0 for f in same_d):
+            warn(f"'{fz['src'].strip()}': 소문자 {fz['tol']}는 축 공차인데 Ø{fz['d']:g}는 깎아 낸 구멍입니다. "
+                 f"구멍이면 대문자({fz['tol'].upper()})가 맞습니다. 확인해 주세요.")
     bb = shape.BoundingBox()
     order = {"top": 0, "bottom": 1, "front": 2, "right": 3, "left": 4, "back": 5}
     report = {

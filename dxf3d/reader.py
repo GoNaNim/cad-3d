@@ -442,7 +442,8 @@ def split_views(sheet, tol):
 
 def _slant(v):
     # 길이로 잰다: 원통끼리 만나는 곡선처럼 잘게 쪼갠 짧은 빗금이 많아도 정투상도는 정투상도
-    ls = [e for e in v.edges if e.kind == "line"]
+    # 나사 표시(THREAD 층 3/4 원을 잘게 쪼갠 선)는 빗금이 아니다
+    ls = [e for e in v.edges if e.kind == "line" and not re.search(r"THREAD|나사", e.layer or "", re.I)]
     v.slanted_ratio = sum(e.length for e in ls if _is_slanted(e)) / max(1e-9, sum(e.length for e in ls))
 
 
@@ -485,7 +486,8 @@ def label_views(views, texts, warn):
 
 
 def pick_plan_front(views, texts, warn):
-    ortho = [v for v in views if v.name != "iso" and v.slanted_ratio <= 0.3]
+    # 이름표가 붙은 투상도는 빗금이 많아도(작은 부품에 나사 표시·모따기가 몰림) 정투상도로 본다
+    ortho = [v for v in views if v.name != "iso" and (v.slanted_ratio <= 0.3 or v.name in ("plan", "front", "right", "left"))]
     plan = next((v for v in ortho if v.name == "plan"), None)
     front = next((v for v in ortho if v.name == "front"), None)
     first_angle = any(re.search(r"1\s*각법|FIRST\s*ANGLE", t.text, re.I) for t in texts)

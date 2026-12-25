@@ -162,11 +162,56 @@ def read_datum_letters(texts, lines, frames):
     return sorted(out)
 
 
-def read_gdt(sheet):
+# 글로 적은 틀: "⌖ Ø0.05 A B", "⊥ 0.02 | A", "// 0.03 A", "FLATNESS 0.02", "3. 평행도 0.02 (A)" (웹 gdt.js readGdtText와 같음)
+UNI_SYM = [("⌖", "pos"), ("⊕", "pos"), ("⊥", "perp"), ("∥", "par"), ("//", "par"), ("⏥", "flat"), ("▱", "flat"), ("⌭", "cyl"),
+           ("⌒", "profl"), ("⌓", "profs"), ("◎", "conc"), ("⌯", "sym"), ("⌰", "trun"), ("↗", "run"), ("⏤", "straight"),
+           ("○", "circ"), ("◯", "circ"), ("∠", "ang")]
+WORD_SYM = [("TRUE POSITION", "pos"), ("POSITION", "pos"), ("FLATNESS", "flat"), ("STRAIGHTNESS", "straight"), ("CIRCULARITY", "circ"),
+            ("ROUNDNESS", "circ"), ("CYLINDRICITY", "cyl"), ("PROFILE OF A LINE", "profl"), ("LINE PROFILE", "profl"),
+            ("PROFILE OF A SURFACE", "profs"), ("SURFACE PROFILE", "profs"), ("PROFILE", "profs"), ("PARALLELISM", "par"),
+            ("PERPENDICULARITY", "perp"), ("SQUARENESS", "perp"), ("ANGULARITY", "ang"), ("CONCENTRICITY", "conc"),
+            ("COAXIALITY", "conc"), ("SYMMETRY", "sym"), ("TOTAL RUNOUT", "trun"), ("CIRCULAR RUNOUT", "run"), ("RUNOUT", "run"),
+            ("진직도", "straight"), ("평면도", "flat"), ("진원도", "circ"), ("원통도", "cyl"), ("선의 윤곽도", "profl"), ("면의 윤곽도", "profs"),
+            ("평행도", "par"), ("직각도", "perp"), ("경사도", "ang"), ("위치도", "pos"), ("동심도", "conc"), ("동축도", "conc"),
+            ("대칭도", "sym"), ("원주 흔들림", "run"), ("온 흔들림", "trun")]
+_ALT = "|".join([re.escape(k) for k, _ in UNI_SYM] + [k.replace(" ", r"\s+") for k, _ in WORD_SYM])
+TEXT_FRAME = re.compile(r"^\s*(?:\d+\s*[.)]\s*)?(" + _ALT + r")\s*[|:]?\s*(Ø|⌀)?\s*(\d*\.?\d+)\s*(Ⓜ|Ⓛ|Ⓟ|\(M\)|\(L\))?"
+                        r"((?:\s*[|/,(\s]\s*[A-Z](?:-[A-Z])?\s*\)?)*)\s*\|?\s*$", re.I)
+GDT_HINT = re.compile(r"[⌖⊕⊥∥⏥▱⌭⌒⌓◎⌯⌰↗⏤]|\\Fgdt|%%v|\b(TRUE\s+POSITION|FLATNESS|PERPENDICULARITY|PARALLELISM|CONCENTRICITY|"
+                      r"CYLINDRICITY|CIRCULARITY|RUNOUT|ANGULARITY|STRAIGHTNESS)\b|기하\s*공차|진직도|진원도|원통도|평행도|직각도|경사도|"
+                      r"위치도|동심도|대칭도|흔들림", re.I)
+
+
+def read_gdt_text(texts):
+    out = []
+    for t in texts:
+        m = TEXT_FRAME.match(t.text)
+        if not m:
+            continue
+        k = re.sub(r"\s+", " ", m.group(1).upper())
+        sym = next((v for u, v in UNI_SYM if u == m.group(1)), None) or next((v for w, v in WORD_SYM if w == k), None)
+        datums = " ".join(re.findall(r"[A-Z](?:-[A-Z])?", m.group(5) or ""))
+        out.append({"sym": sym, "tol": ("Ø" if m.group(2) else "") + m.group(3) + (" " + m.group(4) if m.group(4) else ""),
+                    "datums": datums, "src": "글", "text": t.text})
+    return out
+
+
+def read_gdt(sheet, warn=lambda s: None):
     tx = getattr(sheet, "texts", []) or []
     ls = getattr(sheet, "anno_lines", []) or []
     cs = getattr(sheet, "anno_circles", []) or []
-    frames = [f for t in (getattr(sheet, "tolerances", []) or []) for f in parse_tolerance_text(t["text"])] + read_gdt_frames(tx, ls, cs)
+    tol_f = [(t, parse_tolerance_text(t["text"])) for t in (getattr(sheet, "tolerances", []) or [])]
+    for t, f in tol_f:
+        if not f:
+            warn(f"기하 공차 틀(TOLERANCE) '{t['text']}'을 읽지 못했습니다. 작업 지시서에 넣지 않았으니 도면에서 확인해 주세요.")
+    txt = read_gdt_text(tx)
+    frames = [f for _, fs in tol_f for f in fs] + read_gdt_frames(tx, ls, cs) + txt
+    for t in tx:
+        if any(x["text"] == t.text for x in txt) or not GDT_HINT.search(t.text):
+            continue
+        if re.fullmatch(r"\s*(평면도|정면도|측면도|우측면도|좌측면도|저면도|배면도)\s*", t.text):
+            continue
+        warn(f"'{t.text.strip()}': 기하 공차로 보이는데 기호·값·데이텀을 읽지 못했습니다. 작업 지시서에 넣지 않았으니 도면에서 확인해 주세요.")
     gdt = [{"sym": f["sym"], "label": gdt_label(f["sym"]), "tol": f["tol"], "datums": f["datums"],
             "text": f"{gdt_label(f['sym'])} {f['tol']}" + (f" ({f['datums']})" if f["datums"] else "")} for f in frames]
     return {"gdt": gdt, "datums": read_datum_letters(tx, ls, frames)}
