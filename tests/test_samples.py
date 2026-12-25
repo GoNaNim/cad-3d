@@ -165,3 +165,10 @@ def test_pdf_fit_to_page(tmp_path, name, vol):
 def test_pdf_fit_to_page_asks_first(tmp_path):
     r = run("web/pdf_fit_bracket.pdf", tmp_path)
     assert any(q["키"] == "scale" and not q["고름"] for q in r["고르기"])
+
+
+def test_part_info_roughness():
+    from dxf3d.partinfo import read_part_info
+    from dxf3d.reader import Text
+    info = read_part_info([Text("Ra 3.2", (0, 0), "TEXT"), Text("(Ra 0.8)", (5, 0), "TEXT"), Text("Ra3.2", (9, 0), "TEXT")])
+    assert info["rough"] == ["Ra 3.2", "Ra 0.8"]
