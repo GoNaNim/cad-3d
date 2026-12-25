@@ -671,8 +671,11 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         d = n.depth
         if d is None:
             return False
-        side = "back" if n.back else (n.at or "top")
+        side = "bottom" if getattr(n, "side", None) == "bottom" else "back" if n.back else (n.at or "top")
         side_seg = outlines.get("right") or outlines.get("left")
+        # 아래에서 낸 턱: 정면·측면 외형에 바닥에서 깊이만큼 올라온 가로선(외형 자르기가 이미 깎는다)
+        if side == "bottom":
+            return has_line(outlines.get("front"), 1, d) or has_line(side_seg, 1, d)
         if side == "top":
             return has_line(outlines.get("front"), 1, T - d) or has_line(side_seg, 1, T - d)
         if side == "right":
