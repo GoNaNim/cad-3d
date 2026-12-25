@@ -21,6 +21,7 @@ from .notes import COARSE, parse_notes, parse_notes_at, parse_thickness, tap_dri
 from .dimcheck import can_fix, dim_scale, odd_dims, plan_fix, read_dims, refine_scale, text_dims
 from .holetable import is_grid_table, read_hole_tables
 from .partinfo import read_part_info
+from .gdt import read_gdt
 from .reader import (DEFAULT_IGNORE, find_scale, label_views, pick_plan_front, pick_side, read_sheet,
                      split_views, _contains, _dist_to_bbox)
 
@@ -1339,7 +1340,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     if not shape.isValid():
         warn("만들어진 솔리드가 유효성 검사를 통과하지 못했습니다.")
 
-    part_info = read_part_info(texts, warn)
+    part_info = {**read_part_info(texts, warn), **read_gdt(sheet)}  # 기하 공차·데이텀은 측정할 것으로 넘긴다
     bb = shape.BoundingBox()
     order = {"top": 0, "bottom": 1, "front": 2, "right": 3, "left": 4, "back": 5}
     report = {

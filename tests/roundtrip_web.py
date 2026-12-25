@@ -44,6 +44,12 @@ for dxf in sorted(folder.glob("*.dxf")):
             if fits != info["fits"] or pi["name"] != info["name"] or pi["material"] != info["material"] or pi["gentol"] != info["gentol"]:
                 ok = False
                 print(f"      부품정보 {info} → {fits} {pi['name']} {pi['material']} {pi['gentol']}")
+            # 거칠기·기하 공차·데이텀·열처리(덤프에 있을 때만): 웹과 같게 읽어야 한다
+            for k, got in (("rough", pi.get("rough", [])), ("treat", pi.get("treat", [])), ("datums", pi.get("datums", [])),
+                           ("gdt", [f"{g['sym']} {g['tol']}" + (f" {g['datums']}" if g["datums"] else "") for g in pi.get("gdt", [])])):
+                if k in info and sorted(got) != sorted(info[k]):
+                    ok = False
+                    print(f"      {k} {info[k]} → {got}")
         warned = bool(rep["경고"]) or bool(rep["고르기"])
         k = "맞음" if ok else ("틀림(경고)" if warned else "틀림(경고없음)")
         print(f"{dxf.stem:11} {k}  크기 {exp['size']} → {size}  부피 {want/1000:.2f} → {v/1000:.2f}cm³  경고 {len(rep['경고'])}")

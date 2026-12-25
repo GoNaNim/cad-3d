@@ -7,6 +7,8 @@ import re
 NUM = r"(\d+(?:\.\d+)?)"
 DIA_TOL = re.compile(r"Ø\s*" + NUM + r"\s*(?:([A-Za-z]{1,2}\d{1,2})(?![\d.A-Za-z])|\(?\s*(±\s*\d+(?:\.\d+)?)|\(?\s*([+-]\s*\d+(?:\.\d+)?)\s*[/ ,]\s*([+-]?\s*\d+(?:\.\d+)?)(?![\d.]))")
 LEN_TOL = re.compile(r"^\s*" + NUM + r"\s*(?:(±\s*\d+(?:\.\d+)?)|([+-]?\s*\d+(?:\.\d+)?)\s*/\s*([+-]?\s*\d+(?:\.\d+)?))\s*$")
+TREAT = re.compile(r"열처리|담금질|뜨임|풀림|불림|조질|침탄|질화|고주파|진공\s*열처리|HRC|HRB|\bHV\s*\d|도금|아노다이징|양극\s*산화|알루마이트|흑염|흑색\s*산화|흑착색|착색|크롬|니켈|아연|파커라이징|인산염|도장|분체|HEAT\s*TREAT|QUENCH|TEMPER|HARDEN|CARBURI|NITRID|ANODI[ZS]|PLATING|PLATED|BLACK\s*OXIDE|CHROME|NICKEL|ZINC|PAINT|POWDER\s*COAT|PASSIVAT", re.I)  # 열처리·표면 처리 글(웹과 같은 식)
+
 GENTOL = re.compile(r"(?:KS\s*B\s*ISO\s*2768|ISO\s*2768|KS\s*B\s*0412)\s*[-–]?\s*([fmcvFMCV]|정밀|중간|거친|아주\s*거친)?")
 GENTOL_LABEL = re.compile(r"^\s*(일반\s*공차|보통\s*공차|GENERAL\s*TOL(?:ERANCE)?S?\.?|UNSPECIFIED\s*TOL(?:ERANCE)?S?\.?)\s*:?\s*", re.I)
 NAME_LABEL = re.compile(r"^\s*(품\s*명|부품\s*명|PART\s*NAME|NAME|TITLE)\s*:?\s*$", re.I)
@@ -62,7 +64,7 @@ def _value_of(texts, t):
 
 
 def read_part_info(texts, warn=lambda s: None):
-    fits, len_tols, rough = [], [], []
+    fits, len_tols, rough, treat = [], [], [], []
     gentol = name = material = None
 
     def put_fit(kind, d, tol, src):
@@ -98,6 +100,9 @@ def read_part_info(texts, warn=lambda s: None):
             v = f"{r.group(1)} {float(r.group(2)):g}"
             if v not in rough:
                 rough.append(v)
+        # 열처리·도금 등: 가공 순서와 처리 뒤 치수 변화를 볼 수 있게 넘긴다(번호 "1." 떼기)
+        if TREAT.search(s) and s.strip() not in treat:
+            treat.append(re.sub(r"^\d+\s*[.)]\s*", "", s.strip()))
     for t in texts:
         if GENTOL_LABEL.search(t.text):
             rest = GENTOL_LABEL.sub("", t.text).strip()
@@ -114,4 +119,5 @@ def read_part_info(texts, warn=lambda s: None):
             v = _value_of(texts, t)
             if v:
                 material = v.text.strip()
-    return {"fits": fits, "len_tols": len_tols, "gentol": gentol, "name": name, "material": material, "rough": rough}
+    tr = [x for x in treat if not material or (x != material and material not in x)]
+    return {"fits": fits, "len_tols": len_tols, "gentol": gentol, "name": name, "material": material, "rough": rough, "treat": tr}
