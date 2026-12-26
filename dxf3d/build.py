@@ -669,7 +669,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                     notes.append(n)
     notes.sort(key=lambda n: rank[n.kind] - (0.5 if getattr(n, "pin", None) else 0))
     # 글자 표시: 같은 지름인데 깊이·나사가 다른 구멍 묶음은 주기 끝 '(A)'와 원 옆 'A' 글자로 가른다(웹 부품도가 이렇게 그림).
-    # 같은 지름의 구멍 주기가 모두 글자를 달았을 때만 그 글자 옆 원으로 좁힌다(하나라도 없으면 숨은선·고르기로)
+    # 같은 지름의 구멍 주기가 모두 서로 다른 글자를 달고, 글자마다 가장 가까운 원이 뚜렷하며(글자 가운데로 잼),
+    # 주기마다 글자 원 수가 개수와 같고 서로 겹치지 않을 때만 그 원으로 좁힌다. 하나라도 어긋나면 숨은선·고르기로
     plan_circles = [f for f in faces if f.side == "top" and f.kind == "원"]
 
     def tag_of(n):
@@ -677,24 +678,43 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         return m.group(1) if m else None
 
     def near_tag(t, dia):
-        q = ((t.pos[0] - plan.bbox[0]) * s, (t.pos[1] - plan.bbox[1]) * s)
-        cs = [f for f in plan_circles if _num_close(f.dia, dia)]
-        c = min(cs, key=lambda f: math.dist(f.center, q), default=None)
-        return c if c is not None and math.dist(c.center, q) < max(15 * s, c.dia * 2) else None
+        """글자 하나 → 그 원. 먼 글자는 None, 가장 가까운 원이 뚜렷하지 않으면 False(묶음 전체를 버림)."""
+        h = t.h or 2.5
+        q = ((t.pos[0] + 0.3 * h - plan.bbox[0]) * s, (t.pos[1] + 0.5 * h - plan.bbox[1]) * s)
+        cs = sorted((f for f in plan_circles if _num_close(f.dia, dia)), key=lambda f: math.dist(f.center, q))
+        if not cs or math.dist(cs[0].center, q) >= max(15 * s, cs[0].dia * 2):
+            return None
+        if len(cs) > 1 and math.dist(cs[1].center, q) - math.dist(cs[0].center, q) < 0.6 * h * s:
+            return False
+        return cs[0]
 
     hole_notes = [n for n in notes if hole_like(n) and not getattr(n, "pin", None)]
+    seen = set()
     for n in hole_notes:
-        tag = tag_of(n)
-        if not tag or not all(m is n or not _num_close(m.dia, n.dia) or tag_of(m) for m in hole_notes):
+        if id(n) in seen:
             continue
-        cs = []
-        for t in texts:
-            if t.text.strip() == tag:
-                c = near_tag(t, n.dia)
-                if c is not None and c not in cs:
-                    cs.append(c)
-        if cs:
-            n.tagged = cs
+        group = [m for m in hole_notes if _num_close(m.dia, n.dia)]
+        seen.update(id(m) for m in group)
+        tags = [tag_of(m) for m in group]
+        if len(group) < 2 or not all(tags) or len(set(tags)) != len(tags):
+            continue
+        ok, got = True, []
+        for m, tag in zip(group, tags):
+            cs = []
+            for t in texts:
+                if t.text.strip() == tag:
+                    c = near_tag(t, m.dia)
+                    if c is False:
+                        ok = False
+                    elif c is not None and all(c is not x for x in cs):
+                        cs.append(c)
+            if len(cs) != (m.count or 1):
+                ok = False
+            got.append(cs)
+        flat = [c for cs in got for c in cs]
+        if ok and len({id(c) for c in flat}) == len(flat):
+            for m, cs in zip(group, got):
+                m.tagged = cs
 
     def host_top(f):
         return top.host_of.get(f.comp) if f.side == "top" else None
