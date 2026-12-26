@@ -212,7 +212,7 @@ def _depth_in(part):
 
 
 # 'M6 볼트용'·'FOR M6 SHCS'처럼 지나가는 볼트를 말한 글(탭 글 없음)은 나사로 읽지 않게 지운다: 그 구멍은 볼트가 지나가는 구멍
-BOLT_FOR = re.compile(r"[(（]?\s*(?:FOR\s+)?M\s*\d+(?:\.\d+)?(?:\s*[×xX]\s*\d+(?:\.\d+)?)?\s*(?:육각\S*|접시머리\S*|용)?\s*(?:볼트|BOLT|SCREW|SHCS|CAP\s*SCREW|CLEARANCE)\s*(?:용|구멍)?\s*[)）]?", re.I)
+BOLT_FOR = re.compile(r"[(（]?\s*(?:FOR\s+)?M\s*\d+(?:\.\d+)?(?:\s*[×xX]\s*\d+(?:\.\d+)?)?\s*(?:육각\S*|접시머리\S*|용)?\s*(?:볼트|BOLT(?!\s*CIRCLE)|SCREW|SHCS|CAP\s*SCREW|CLEARANCE)\s*(?:용|구멍)?\s*[)）]?", re.I)
 
 
 def _with_text(t, s):
@@ -225,23 +225,31 @@ def _split_texts(texts):
     out = []
     for t in texts:
         s = t.text
-        if not re.search(r"탭|TAP", s, re.I) and BOLT_FOR.search(s) and HOLE_RE.search(BOLT_FOR.sub("", s)):
-            s = re.sub(r"[,;\s]+$", "", re.sub(r"\s+", " ", BOLT_FOR.sub(" ", s))).strip()
-            t = _with_text(t, s)
+        # 지울 때는 남은 글에 볼트 호칭 이상의 Ø(지나가는 구멍)가 있을 때만: 'M6 볼트 체결, Ø5 깊이 12'의 Ø5는 탭 기초 구멍일 수 있다
+        bm = None if re.search(r"탭|TAP", s, re.I) else BOLT_FOR.search(s)
+        if bm:
+            r = BOLT_FOR.sub(" ", s)
+            mj = float(re.search(r"M\s*(\d+(?:\.\d+)?)", bm.group(0), re.I).group(1))
+            if any(float(x.group(1)) >= mj for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", r)):
+                s = re.sub(r"[,;\s]+$", "", re.sub(r"\s+", " ", r)).strip()
+                t = _with_text(t, s)
         # 한 줄에 구멍과 자리를 함께 적은 주기('4-Ø6.6 관통, Ø11 자리파기 깊이 6.5'): 두 Ø로 나눠 따로 읽는다(뒤 자리 깊이가 앞 관통 구멍 깊이가 되지 않게)
         hs = list(HOLE_RE.finditer(s))
         if len(hs) != 2 or _tap_search(s) or DRILL_RE.search(s) or CSK_RE.search(s) or re.search(r"PCD|P\.C\.D|원주|피치\s*원", s, re.I):
             out.append(t)
             continue
-        i2 = hs[1].start() + (hs[1].group(0).index("Ø") if hs[1].group(1) else 0)
+        i2 = hs[1].start()
         a, b = s[:i2], s[i2:]
         if not (THRU_RE.search(a) or _find_depth(a)) or not (CBORE_RE.search(s) or _find_depth(b)) or odd(b, _find_depth(b), True):
             out.append(t)
             continue
         lead = re.search(r"(⌴|카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE)\s*$", a, re.I)
         a2 = a[:lead.start()] if lead else a
-        out.append(_with_text(t, re.sub(r"[,;\s]+$", "", a2)))
-        out.append(_with_text(t, ((lead.group(1) + " " if lead else "") + b + ("" if CBORE_RE.search(b) or lead else " 자리파기")).strip()))
+        # 면 표시('(아래)'·'뒷면'·'(뒤쪽)')는 두 쪽 모두에
+        marks = [m.group(0) for m in (BOTTOM_RE.search(s), BACK_RE.search(s)) if m]
+        keep = lambda x: x + "".join(" " + m for m in marks if m not in x)
+        out.append(_with_text(t, keep(re.sub(r"[,;\s]+$", "", a2))))
+        out.append(_with_text(t, keep(((lead.group(1) + " " if lead else "") + b + ("" if CBORE_RE.search(b) or lead else " 자리파기")).strip())))
     return out
 
 
