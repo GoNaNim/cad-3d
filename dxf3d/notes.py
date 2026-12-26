@@ -168,7 +168,7 @@ def parse_thickness(texts, warn=lambda _m: None):
         for rx in THICK_RE:
             m = rx.search(t.text)
             if m:
-                if odd(t.text, m):
+                if odd(t.text, m, "thick"):
                     warn(f"두께 글 '{t.text}'을 mm로 읽을 수 없어 쓰지 않았습니다. 두께를 확인해 주세요.")
                 else:
                     found.append((float(m.group(1)), t.text))
@@ -178,7 +178,7 @@ def parse_thickness(texts, warn=lambda _m: None):
 
 def _depth_in(part):
     m = DEPTH_RE.search(part)
-    return None if odd(part, m) else m
+    return None if odd(part, m, True) else m
 
 
 def parse_notes(texts, warn):
@@ -188,14 +188,16 @@ def parse_notes(texts, warn):
         d0 = DEPTH_RE.search(s)
         thru = THRU_RE.search(s)
         # 깊이라고 적혔는데 숫자를 mm로 읽을 수 없으면(인치, cm, 분수, 범위, 숫자 없음) 앞 숫자만 쓰거나 관통으로 만들지 않는다
-        bad = odd(s, d0) or (not d0 and not thru and bool(DEPTH_WORD_RE.search(s)))
+        bad = odd(s, d0, True) or (not d0 and not thru and bool(DEPTH_WORD_RE.search(s)))
         d = None if bad else d0
+        if bad and thru:
+            warn(f"'{s}': 깊이를 mm로 읽을 수 없어 관통만 읽었습니다. 깊이를 확인해 주세요.")
         hm, hole = HEIGHT_RE.search(s), HOLE_RE.search(s)
         # 지름을 mm로 읽을 수 없으면(Ø1/2", Ø12.5 inch) 그 주기는 쓰지 않는다. 나사 규격의 인치는 아래 xthread가 읽는다
         if hole and odd(s, hole):
             warn(f"'{s}': 지름을 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 지름과 깊이를 확인해 주세요.")
             continue
-        if hm and odd(s, hm) and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
+        if hm and odd(s, hm, True) and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
             warn(f"'{s}': 높이를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다.")
             continue
         if hm and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
@@ -259,6 +261,9 @@ def parse_notes(texts, warn):
                 warn(f"'{s}': 깊이를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 깊이를 확인해 주세요.")
             continue
         if not (d or thru or bad):
+            continue
+        if not hole and (odd(s, SIZE_RE.search(s)) or (STEP_RE.search(s) and odd(s, WIDTH_RE.search(s), True))):
+            warn(f"'{s}': 크기를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 크기를 확인해 주세요.")
             continue
         side = "bottom" if BOTTOM_RE.search(s) else "top"
         depth = float(d.group(1)) if d else None

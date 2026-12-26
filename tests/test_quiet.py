@@ -66,14 +66,16 @@ def test_decimal_comma(tmp_path):
     assert run(tmp_path, note="M12×1,25 탭 관통", dia=10.8)["탭"][0]["피치"] == 1.25
 
 
-@pytest.mark.parametrize("d", ['0.5"', '1/2"', "2cm", "2 cm", "10~12", "1,200", "?", "3 inch"])
+@pytest.mark.parametrize("d", ['0.5"', '1/2"', "2cm", "2 cm", "10~12", "1,200", "?", "3 inch", "2D", "1.5D", "2×D", "2 D", "0.5t", "1 1/2", '1 1/2"', '1-1/2"', "1'",
+                               "1'-2\"", "10-12", "10 - 12", "10 to 12", "10mm-12mm", "12um", "12 µm", "12mil", "12 thou", "1O", "1 2", "1e1", "12E", "12?", "5×2", "5,3곳"])
 def test_depth_not_mm(tmp_path, d):
     a = run(tmp_path, note=f"Ø10 깊이 {d}")
     assert "깊이를 읽지 못함" in a["물음"], d
     assert not [x for x in hole_depths(a) if x not in (0, 0.0)], d
 
 
-@pytest.mark.parametrize("d,v", [("12", 12), ("12mm", 12), (".5", 0.5), ("12 mm", 12)])
+@pytest.mark.parametrize("d,v", [("12", 12), ("12mm", 12), (".5", 0.5), ("12 mm", 12), ("12mm 이상", 12), ("12 MIN", 12), ("12±0.1", 12), ("12 -0.1", 12),
+                                 ("12 +0.1/0", 12), ("12%%p0.1", 12), ("12까지", 12), ("12 4개", 12), ("12, 4개", 12), ("12, 양면 모따기", 12), ("12-1개", 12), ("12)", 12)])
 def test_depth_mm(tmp_path, d, v):
     a = run(tmp_path, note=f"Ø10 깊이 {d}")
     assert "읽지 못함" not in a["물음"] and hole_depths(a) == [v]
@@ -101,3 +103,13 @@ def test_units(tmp_path):
     assert not any(c.get("키") == "unit" for c in run(tmp_path, note="Ø10 관통")["고르기"])
     m = run(tmp_path, note="Ø10 관통", unit=6)
     assert not any(c.get("키") == "unit" for c in m["고르기"]) and "mm로 읽었습니다" in m["말"]
+
+
+def test_strict_more(tmp_path):
+    assert "깊이를 읽지 못함" in run(tmp_path, note='Ø10 1/2" DEEP')["물음"]
+    assert "지름을 mm로" in run(tmp_path, note='Ø1 1/2" 관통')["말"]
+    assert "관통만 읽었습니다" in run(tmp_path, note="Ø10 THRU ⌴Ø16 ↧2D")["말"]
+    for t in ["t20-25", "t20um", 't1 1/2"', "t20?"]:
+        assert "두께 글" in run(tmp_path, note="Ø10 관통", thick=t)["말"], t
+    for t in ["t20", "t20 SS400", "t20×100×60", "두께 20t", "t20mm", "t20-SS400", "t20, 2EA"]:
+        assert "두께 글" not in run(tmp_path, note="Ø10 관통", thick=t)["말"], t
