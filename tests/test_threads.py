@@ -113,3 +113,21 @@ def test_big_dia_is_not_tap_drill(text, kind, td):
     from dxf3d.notes import parse_notes
     n = parse_notes([_T(text)], lambda m: None)[0]
     assert n.kind == kind and (kind != "tap" or (n.tap_depth == td and n.drill in (None, 5.0)))
+
+
+def test_bolt_and_spot_one_line():
+    from dxf3d.notes import parse_notes
+    from dxf3d.reader import Text
+    def p(s):
+        w = []
+        return [(n.kind, n.depth, n.tap_depth) for n in parse_notes([Text(s, (0, 0), "0")], w.append)], w
+    # 한 줄 카운터보어: 관통 구멍 + 자리 깊이(자리 깊이가 구멍 깊이가 되지 않게)
+    assert p("4-Ø6.6 관통, Ø11 자리파기 깊이 6.5")[0] == [("hole", None, None), ("hole", 6.5, None)]
+    assert p("4-Ø6.6 THRU C'BORE Ø11 DP 6.5 FOR M6 SHCS")[0] == [("hole", None, None), ("hole", 6.5, None)]
+    # 볼트용 글은 탭 아님
+    assert p("4-Ø8 관통 (M6 볼트용)")[0] == [("hole", None, None)]
+    # 자리 + 탭 한 글: 나사 깊이는 M 뒤, 알림
+    r, w = p("2-Ø7 자리파기 깊이 2, M6 깊이 9")
+    assert r[0][0] == "tap" and r[0][2] == 9 and w
+    # PCD 글의 탭은 탭
+    assert p("PCD Ø20 2-M6×1 관통")[0][0][0] == "tap"
