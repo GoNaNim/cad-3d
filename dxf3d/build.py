@@ -1005,6 +1005,21 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     for f, ns in by.values():
         if len({(depth_key(n), n.kind) for n in ns}) > 1:
             side_amb[id(f)] = (f, ns)
+    # 구멍표 줄(자리가 정해진 주기)과 글 주기가 같은 원에서 깊이·나사가 다르면 어느 쪽도 이기게 하지 않고 고르게 한다
+    pinned = {}
+    for n in notes:
+        if hole_like(n) and getattr(n, "pin", None):
+            for f in hits_of(n):
+                pinned.setdefault(id(f), (f, []))[1].append(n)
+    if pinned:
+        for n in notes:
+            if hole_like(n) and not getattr(n, "pin", None):
+                for f in hits_of(n):
+                    if id(f) in pinned and any((depth_key(m), m.kind) != (depth_key(n), n.kind) for m in pinned[id(f)][1]):
+                        ns = list(side_amb[id(f)][1]) if id(f) in side_amb else list(pinned[id(f)][1])
+                        if all(x is not n for x in ns):
+                            ns.append(n)
+                        side_amb[id(f)] = (f, ns)
     for n in notes:
         if n.kind == "keyway":
             continue
@@ -1146,6 +1161,19 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     if amb:
         _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn, ask)
+    # 고를 원에 걸린 주기가 다른 원을 하나도 얻지 못했으면 '(뒤쪽)' 없이 적힌 뒤·왼쪽 구멍 주기일 수 있다:
+    # 주기가 없는 같은 지름 숨은 원(뒤쪽)도 같은 보기로 고르게 한다
+    if side_amb:
+        lost = []
+        for _, ns in side_amb.values():
+            for n in ns:
+                if not getattr(n, "matched", 0) and all(x is not n for x in lost):
+                    lost.append(n)
+        for f in back_faces:
+            if f.kind == "원" and not f.tap and not f.xtap and not f.from_note and id(f) not in side_amb:
+                ns = [n for n in lost if _num_close(n.dia, f.dia)]
+                if ns:
+                    side_amb[id(f)] = (f, ns)
     for f, ns in side_amb.values():
         warn(f"{f.label()}은 같은 지름 주기가 여럿({', '.join(repr(n.text) for n in ns)})이라 어느 주기인지 가리지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
         opts = []

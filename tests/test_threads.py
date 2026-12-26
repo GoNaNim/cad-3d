@@ -48,3 +48,40 @@ def test_mixed_hand_unsure_asks(name):
     _, rep = convert(os.path.join(HERE, name + ".dxf"))
     assert rep["고르기"] and not rep["탭"]
     assert all("어느 주기인지" in c["물음"] for c in rep["고르기"])
+
+
+def test_front_back_same_axis():
+    # 같은 축에서 앞 왼나사·뒤 오른나사: 둘 다 제 나사로
+    _, rep = convert(os.path.join(HERE, "섞임-앞뒤같은축.dxf"))
+    assert not rep["고르기"]
+    assert sorted(bool(t.get("왼나사")) for t in rep["탭"]) == [False, True]
+
+
+class _T:
+    def __init__(self, text):
+        self.text, self.pos = text, (0.0, 0.0)
+
+
+@pytest.mark.parametrize("text,lh,warned", [
+    ("M6x1 L.H. 깊이 9", True, False), ("M6x1 역나사 깊이 9", True, False), ("M6x1 좌탭 깊이 9", True, False),
+    ("M6x1 LEFT 깊이 9", False, True), ("M6x1 (좌) 깊이 9", False, True), ("M6x1 깊이 9", False, False),
+])
+def test_left_hand_words(text, lh, warned):
+    from dxf3d.notes import parse_notes
+    w = []
+    (n,) = parse_notes([_T(text)], w.append)
+    assert n.lh == lh and bool(w) == warned
+
+
+@pytest.mark.parametrize("text,pitch", [("M8 P1.0 깊이 12", 1.0), ("M8 피치 1 깊이 12", 1.0), ("M8 PITCH 1.0 깊이 12", 1.0), ("M8 깊이 12", 1.25)])
+def test_pitch_words(text, pitch):
+    from dxf3d.notes import parse_notes
+    (n,) = parse_notes([_T(text)], lambda m: None)
+    assert n.pitch == pitch
+
+
+def test_two_threads_in_one_note_warns():
+    from dxf3d.notes import parse_notes
+    w = []
+    parse_notes([_T("M6x1 깊이 6, M8x1.25 깊이 9")], w.append)
+    assert any("둘 이상" in x for x in w)
