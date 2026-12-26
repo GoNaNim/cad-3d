@@ -151,7 +151,7 @@ def test_back_spot_and_fit_forms():
 def test_orphan_bottom_circle_asks_and_back_spot():
     here = os.path.join(os.path.dirname(__file__), "..", "samples", "threads")
     _, r = convert(os.path.join(here, "아래-주기없음.dxf"))
-    assert sum("아랫면에서 뚫은 구멍" in c["물음"] for c in r["고르기"]) == 4
+    assert sum("아랫면 구멍" in c["물음"] for c in r["고르기"]) == 4
     x, r = convert(os.path.join(here, "뒷면자리-반대면.dxf"))
     import math
     assert not r["고르기"] and abs(x.Volume() - (80 * 60 * 20 - 4 * math.pi * 3.3 ** 2 * 20 - 4 * math.pi * (5.5 ** 2 - 3.3 ** 2) * 6.5)) < 1

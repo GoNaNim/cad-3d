@@ -101,6 +101,8 @@ def read_part_info(texts, warn=lambda s: None):
                 code = m.group(2)
                 # 괄호 안 등급('Ø10(H7)')은 표에 있는 흔한 끼워맞춤 등급(IT5~11)일 때만: '(A1)'·'(SS41)'는 아님
                 paren = re.sub(r"^[\d.]+", "", m.group(0)[re.search(r"\d", m.group(0)).start():]).lstrip().startswith("(")
+                if paren and re.match(r"\s*(구역|참조|ZONE|SEE|REF)", re.sub(r"^\s*\)", "", s[m.end():]), re.I):
+                    continue
                 if paren and not (fit_deviation(d, code) and 5 <= int(re.sub(r"^[A-Za-z]+", "", code)) <= 11):
                     continue
                 if re.fullmatch(r"[A-Za-z]{1,2}\d{1,2}", code) and not re.match(r"(M|DP|R|C|T|EA|PC)", code, re.I):
@@ -122,7 +124,7 @@ def read_part_info(texts, warn=lambda s: None):
         # 깊이 뒤에 적은 등급('2-Ø10 깊이 12 H7'): 지름 하나에 따로 떨어진 등급 하나면 그 지름의 끼워맞춤
         ds = list(re.finditer(r"Ø\s*(\d+(?:\.\d+)?)", s))
         # 등급은 깊이·관통 바로 뒤에 있을 때만('SEE D9'·'DETAIL E6'·'철근 D10'은 아님), 나사 글은 빼고, 흔한 끼워맞춤 등급(IT5~11)만
-        gs = [] if re.search(r"(?<![A-Za-z])M\s*\d", s) else [g.group(1) + g.group(2) for g in re.finditer(r"(?:(?:깊이|DEPTH|DP|↧)\s*[=:]?\s*\d+(?:\.\d+)?|관통|THRU)\s*\(?([A-Za-z]{1,2})(\d{1,2})\)?(?![\d.A-Za-z])", s, re.I) if 5 <= int(g.group(2)) <= 11]
+        gs = [] if re.search(r"(?<![A-Za-z])M\s*\d", s) else [g.group(1) + g.group(2) for g in re.finditer(r"(?:(?:깊이|DEPTH|DP|↧)\s*[=:]?\s*\d+(?:\.\d+)?|관통|THRU)\s*\(?([A-Za-z]{1,2})(\d{1,2})\)?(?![\d.A-Za-z])(?!\s*(?:구역|참조|ZONE|SEE|REF))", s, re.I) if 5 <= int(g.group(2)) <= 11]
         if len(ds) == 1 and len(gs) == 1 and not any(abs(f["d"] - float(ds[0].group(1))) < 1e-6 for f in fits) and fit_deviation(float(ds[0].group(1)), gs[0]):
             put_fit("hole" if gs[0][0].isupper() else "shaft", float(ds[0].group(1)), gs[0], s)
         lm = LEN_TOL.match(s)
