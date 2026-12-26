@@ -807,7 +807,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     def hits_of(n):
         # (뒤쪽): 붙은 투상도의 반대쪽. 평면도면 아랫면(평면도 숨은선), 옆 투상도면 뒤·왼쪽. 어느 쪽인지는 아래 '가장 가까운 투상도'로
-        pool = bottom_faces if n.side == "bottom" else (back_faces + bottom_faces) if n.back else [f for f in faces if not f.is_main]
+        # 뒤·왼쪽 숨은 원(back_faces)은 '(뒤쪽)' 주기의 것: 앞 주기의 후보에 넣으면 주기를 읽는 차례에 따라 앞 탭이 뒤로 갈 수 있다
+        pool = bottom_faces if n.side == "bottom" else (back_faces + bottom_faces) if n.back else [f for f in faces if not f.is_main and all(f is not b for b in back_faces)]
         # (앞)·(오른쪽)·(왼쪽) 표시가 있으면 그 면의 형상만
         if n.at and n.at != "top" and not n.back and n.side != "bottom":
             pool = [f for f in pool if f.side == n.at]
