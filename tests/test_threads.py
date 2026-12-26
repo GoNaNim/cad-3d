@@ -42,7 +42,7 @@ def test_mixed_hand(name, want):
     assert got == want
 
 
-@pytest.mark.parametrize("name", ["섞임-글자없음", "섞임-큰판줄", "섞임-남는B글자", "섞임-같은글자"])
+@pytest.mark.parametrize("name", ["섞임-글자없음", "섞임-큰판줄", "섞임-남는B글자", "섞임-같은글자", "섞임-앞면", "섞임-앞면깊이"])
 def test_mixed_hand_unsure_asks(name):
     # 글자가 없거나, 글자가 어느 구멍 것인지 뚜렷하지 않거나(작은 축척·남는 글자·같은 글자): 만들지 않고 고르기
     _, rep = convert(os.path.join(HERE, name + ".dxf"))

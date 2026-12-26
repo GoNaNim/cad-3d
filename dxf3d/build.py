@@ -107,7 +107,7 @@ class Region:
 
 def _tap_key(n):
     """나사 주기의 나사 정체(규격·크기·피치·왼나사). 구멍 주기는 빈 문자."""
-    return f"{n.std or ''}{n.size}|{n.pitch}|{'LH' if n.lh else ''}" if n.kind == "tap" else ""
+    return f"{n.std or ''}{n.size}|{n.pitch}|{'LH' if n.lh else ''}|{'T' if n.through else '' if n.tap_depth is None else n.tap_depth}" if n.kind == "tap" else ""
 
 
 def _r(x):
@@ -712,7 +712,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     def near_tag(t, dia):
         """글자 하나 → 그 원. 먼 글자는 None, 가장 가까운 원이 뚜렷하지 않으면 False(묶음 전체를 버림)."""
         h = t.h or 2.5
-        q = ((t.pos[0] + 0.3 * h - plan.bbox[0]) * s, (t.pos[1] + 0.5 * h - plan.bbox[1]) * s)
+        m = t.mid or (t.pos[0] + 0.35 * h, t.pos[1] + 0.5 * h)
+        q = ((m[0] - plan.bbox[0]) * s, (m[1] - plan.bbox[1]) * s)
         cs = sorted((f for f in plan_circles if _num_close(f.dia, dia)), key=lambda f: math.dist(f.center, q))
         if not cs or math.dist(cs[0].center, q) >= max(15 * s, cs[0].dia * 2):
             return None
@@ -993,10 +994,25 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     for n in notes:
         if n.kind == "hole" and n.cbore and n.depth is None:
             warn(f"'{n.text}': 카운터보어(자리파기)가 관통으로 적혀 있습니다. 관통이면 자리가 아니라 큰 구멍이 됩니다. 자리 깊이를 확인해 주세요.")
+    # 정면·측면도의 원은 숨은선으로 가를 수 없다: 같은 원에 깊이·나사가 다른 구멍 주기가 둘 이상 걸리면 그 원은 주기째 고르게 한다
+    side_amb = {}
+    by = {}
+    for n in notes:
+        if hole_like(n) and not getattr(n, "pin", None):
+            for f in hits_of(n):
+                if f.side != "top" and f.kind == "원":
+                    by.setdefault(id(f), (f, []))[1].append(n)
+    for f, ns in by.values():
+        if len({(depth_key(n), n.kind) for n in ns}) > 1:
+            side_amb[id(f)] = (f, ns)
     for n in notes:
         if n.kind == "keyway":
             continue
         hits = hits_of(n)
+        if side_amb and any(id(f) in side_amb for f in hits):
+            hits = [f for f in hits if id(f) not in side_amb]
+            if not hits:
+                continue
         if conflict(n, hits):
             amb.append((n, [f for f in hits if f.side == "top"]))
             hits = [f for f in hits if f.side != "top"]
@@ -1130,6 +1146,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     if amb:
         _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, top, floor_of, warn, ask)
+    for f, ns in side_amb.values():
+        warn(f"{f.label()}은 같은 지름 주기가 여럿({', '.join(repr(n.text) for n in ns)})이라 어느 주기인지 가리지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
+        opts = []
+        for n in ns:
+            if f"'{n.text}'" not in [o[0] for o in opts]:
+                opts.append((f"'{n.text}'", n))
+        ask(f, f"{f.label()}: 같은 지름 주기가 여럿이라 어느 주기인지 모릅니다", opts)
 
     # 깊이는 형상이 시작하는 면에서 잰다: 포켓·단 바닥에 있는 구멍·2단 포켓은 바닥 깊이를 더한다
     # (카운터보어 안쪽 구멍처럼 원 안의 원은 윗면 기준 그대로)
