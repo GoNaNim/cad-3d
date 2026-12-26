@@ -221,7 +221,7 @@ def _with_text(t, s):
     return c
 
 
-def _split_texts(texts):
+def _split_texts(texts, warn):
     out = []
     for t in texts:
         s = t.text
@@ -238,6 +238,8 @@ def _split_texts(texts):
                 t = _with_text(t, s)
         # 한 줄에 구멍과 자리를 함께 적은 주기('4-Ø6.6 관통, Ø11 자리파기 깊이 6.5'): 두 Ø로 나눠 따로 읽는다(뒤 자리 깊이가 앞 관통 구멍 깊이가 되지 않게)
         hs = list(HOLE_RE.finditer(s))
+        if len(hs) > 2 and not _tap_search(s) and not re.search(r"PCD|P\.C\.D|원주|피치\s*원", s, re.I) and (_find_depth(s) or THRU_RE.search(s)):
+            warn(f"'{s}': 한 글에 구멍 지름이 셋 이상 적혀 있어 앞 구멍만 읽었습니다. 단마다 지름과 깊이를 확인해 주세요.")
         if len(hs) != 2 or _tap_search(s) or DRILL_RE.search(s) or CSK_RE.search(s) or re.search(r"PCD|P\.C\.D|원주|피치\s*원", s, re.I):
             out.append(t)
             continue
@@ -258,7 +260,7 @@ def _split_texts(texts):
 
 def parse_notes(texts, warn):
     notes = []
-    texts = _split_texts(texts)
+    texts = _split_texts(texts, warn)
     for t in texts:
         s = t.text.strip()
         d0 = _find_depth(s)
