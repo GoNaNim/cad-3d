@@ -1761,7 +1761,8 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         "경고": warnings,
         "고르기": choices,          # 해석이 둘 이상인 곳: 만들지 않고 남김(웹 CAD 확인 창에서 고름). 도면 전체 물음('키' 있음)은 --pick으로
         "탭": [{"형상": f.label(), "크기": f.tap["size"], "피치": f.tap["pitch"], "기초_구멍": f.dia,
-               "탭_깊이": ("관통" if f.depth == THRU else f.tap["tap_depth"]), "드릴_깊이": ("관통" if f.depth == THRU else f.depth), "근거": f.tap["note"]}
+               "탭_깊이": ("관통" if f.depth == THRU else f.tap["tap_depth"]), "드릴_깊이": ("관통" if f.depth == THRU else f.depth), "근거": f.tap["note"],
+               **({"왼나사": True} if f.tap.get("lh") else {})}
               for f in faces if f.tap],
         "부품_정보": part_info,      # 끼워맞춤·지름 공차, 길이 공차, 일반 공차, 품명, 재질
         "크기(mm)": [_r(bb.xlen), _r(bb.ylen), _r(bb.zlen)],
