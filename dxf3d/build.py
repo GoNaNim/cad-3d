@@ -1501,6 +1501,20 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
             warn(f"{VIEW_KO[f.view_side]}의 숨은 원 Ø{f.dia:g}({SIDE_KO[f.side]}쪽에서 뚫은 구멍으로 보임)의 깊이 표시가 없습니다. 보고서 '고르기'에서 골라 주세요.")
             ask(f, f"{VIEW_KO[f.view_side]}의 숨은 원 Ø{f.dia:g}: {SIDE_KO[f.side]}쪽에서 뚫은 구멍으로 보이지만 깊이 표시가 없습니다",
                 [("관통", THRU), ("만들지 않음", 0.0)])
+    # 평면도의 숨은 원인데 어느 주기에도 안 걸리고 윗면 형상과 같은 축도 아님: 아랫면에서 뚫은 구멍으로 보인다. 말없이 버리지 않고 고르게 한다
+    for f in bottom_faces:
+        if f.kind != "원" or getattr(f, "is_outline", False) or any(x is f for x in faces) or not f.center:
+            continue
+        # 이미 다른 물음(주기 둘 중 어느 것)에 걸린 원은 목록에만 넣는다(물음을 두 번 내면 뒤 답이 앞 답을 덮는다)
+        if getattr(f, "pending", False):
+            faces.append(f)
+            continue
+        if any(x.center and math.dist(x.center, f.center) < 0.05 for x in faces):
+            continue
+        f.depth = None
+        faces.append(f)
+        warn(f"평면도의 숨은 원 Ø{f.dia:g}(아랫면에서 뚫은 구멍이나 아래 섬·보스로 보임)에 주기가 없습니다. 보고서 '고르기'에서 골라 주세요.")
+        ask(f, f"평면도의 숨은 원 Ø{f.dia:g}: 아랫면 구멍(또는 섬·보스)으로 보이지만 주기가 없습니다", [("관통", THRU), ("만들지 않음", 0.0)])
 
     # ---- 탭 표시(3/4 원호, 나사 바깥지름)가 있는데 탭 주기가 없는 원: 탭으로 보되 크기만 알고 깊이는 모른다
     pe = place(plan, plan.edges)

@@ -7,7 +7,7 @@ import re
 from .iso286 import fit_deviation
 
 NUM = r"(\d+(?:\.\d+)?)"
-DIA_TOL = re.compile(r"Ø\s*" + NUM + r"\s*(?:([A-Za-z]{1,2}\d{1,2})(?![\d.A-Za-z])|\(?\s*(±\s*\d+(?:\.\d+)?)|\(?\s*([+-]\s*\d+(?:\.\d+)?)\s*[/ ,]\s*([+-]?\s*\d+(?:\.\d+)?)(?![\d.]))")
+DIA_TOL = re.compile(r"Ø\s*" + NUM + r"\s*(?:\(?\s*([A-Za-z]{1,2}\d{1,2})(?![\d.A-Za-z])|\(?\s*(±\s*\d+(?:\.\d+)?)|\(?\s*([+-]\s*\d+(?:\.\d+)?)\s*[/ ,]\s*([+-]?\s*\d+(?:\.\d+)?)(?![\d.]))")
 LEN_TOL = re.compile(r"^\s*" + NUM + r"\s*(?:(±\s*\d+(?:\.\d+)?)|([+-]?\s*\d+(?:\.\d+)?)\s*/\s*([+-]?\s*\d+(?:\.\d+)?))\s*$")
 TREAT = re.compile(r"열처리|담금질|뜨임|풀림|불림|조질|침탄|질화|고주파|진공\s*열처리|HRC|HRB|\bHV\s*\d|도금|아노다이징|양극\s*산화|알루마이트|흑염|흑색\s*산화|흑착색|착색|크롬|니켈|아연|파커라이징|인산염|도장|분체|HEAT\s*TREAT|QUENCH|TEMPER|HARDEN|CARBURI|NITRID|ANODI[ZS]|PLATING|PLATED|BLACK\s*OXIDE|CHROME|NICKEL|ZINC|PAINT|POWDER\s*COAT|PASSIVAT", re.I)  # 열처리·표면 처리 글(웹과 같은 식)
 
@@ -70,6 +70,15 @@ def _fmt_dev(v):
     return ("+" if r > 0 else "") + f"{r:g}"
 
 
+# 위·아래 첨자로 적은 공차('Ø10⁺⁰·⁰¹⁵₀')를 보통 글('Ø10 +0.015/0')로
+_SUP = dict(zip("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻·˙", "0123456789+-.."))
+_SUB = dict(zip("₀₁₂₃₄₅₆₇₈₉₊₋.", "0123456789+-."))
+
+
+def sup_text(s):
+    return re.sub(r"([⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹·˙]+)\s*([₊₋₀₁₂₃₄₅₆₇₈₉.]+)", lambda m: " " + "".join(_SUP[c] for c in m.group(1)) + "/" + "".join(_SUB[c] for c in m.group(2)), s)
+
+
 def read_part_info(texts, warn=lambda s: None):
     fits, len_tols, rough, treat = [], [], [], []
     gentol = name = material = None
@@ -84,12 +93,18 @@ def read_part_info(texts, warn=lambda s: None):
             fits.append({"kind": kind, "d": d, "tol": tol, "src": src})
 
     for t in texts:
-        s = t.text
+        s = sup_text(t.text)
         for m in DIA_TOL.finditer(s):
             d = float(m.group(1))
             shaft = bool(re.search(r"축|SHAFT", s, re.I))
             if m.group(2):
                 code = m.group(2)
+                # 괄호 안 등급('Ø10(H7)')은 표에 있는 흔한 끼워맞춤 등급(IT5~11)일 때만: '(A1)'·'(SS41)'는 아님
+                paren = re.sub(r"^[\d.]+", "", m.group(0)[re.search(r"\d", m.group(0)).start():]).lstrip().startswith("(")
+                if paren and re.match(r"\s*(구역|참조|ZONE|SEE|REF)", re.sub(r"^\s*\)", "", s[m.end():]), re.I):
+                    continue
+                if paren and not (fit_deviation(d, code) and 5 <= int(re.sub(r"^[A-Za-z]+", "", code)) <= 11):
+                    continue
                 if re.fullmatch(r"[A-Za-z]{1,2}\d{1,2}", code) and not re.match(r"(M|DP|R|C|T|EA|PC)", code, re.I):
                     put_fit("hole" if code[0].isupper() else "shaft", d, code, s)
                     # 등급 뒤 괄호 숫자(H7(+0.021/0))가 그 등급의 표 값과 다르면 글 하나가 틀린 것
@@ -106,6 +121,12 @@ def read_part_info(texts, warn=lambda s: None):
             elif m.group(4):
                 a, b = _num(m.group(4)), _num(m.group(5))
                 put_fit("shaft" if shaft else "hole", d, f"{'+' if a > 0 else ''}{a:g}/{'+' if b > 0 else ''}{b:g}", s)
+        # 깊이 뒤에 적은 등급('2-Ø10 깊이 12 H7'): 지름 하나에 따로 떨어진 등급 하나면 그 지름의 끼워맞춤
+        ds = list(re.finditer(r"Ø\s*(\d+(?:\.\d+)?)", s))
+        # 등급은 깊이·관통 바로 뒤에 있을 때만('SEE D9'·'DETAIL E6'·'철근 D10'은 아님), 나사 글은 빼고, 흔한 끼워맞춤 등급(IT5~11)만
+        gs = [] if re.search(r"(?<![A-Za-z])M\s*\d", s) else [g.group(1) + g.group(2) for g in re.finditer(r"(?:(?:깊이|DEPTH|DP|↧)\s*[=:]?\s*\d+(?:\.\d+)?|관통|THRU)\s*\(?([A-Za-z]{1,2})(\d{1,2})\)?(?![\d.A-Za-z])(?!\s*(?:구역|참조|ZONE|SEE|REF))", s, re.I) if 5 <= int(g.group(2)) <= 11]
+        if len(ds) == 1 and len(gs) == 1 and not any(abs(f["d"] - float(ds[0].group(1))) < 1e-6 for f in fits) and fit_deviation(float(ds[0].group(1)), gs[0]):
+            put_fit("hole" if gs[0][0].isupper() else "shaft", float(ds[0].group(1)), gs[0], s)
         lm = LEN_TOL.match(s)
         if lm:
             len_tols.append({"value": float(lm.group(1)), "tol": _clean(lm.group(2)) if lm.group(2) else f"{_clean(lm.group(3))}/{_clean(lm.group(4))}", "text": s})

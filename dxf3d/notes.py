@@ -38,7 +38,25 @@ STEP_RE = re.compile(r"단|턱|STEP|SHOULDER", re.I)
 SLOT_RE = re.compile(r"슬롯|장공|SLOT", re.I)
 THICK_RE = [re.compile(r"(?:^|[\s,(])[tT]\s*=?\s*" + NUM + r"(?![\d.×xX])"),
             re.compile(r"(?:두께|THK|THICKNESS)\s*[:=]?\s*" + NUM, re.I)]
-BOTTOM_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|BOTTOM|BACK\s*SIDE", re.I)
+# 아랫면(판 뒤쪽) 가공: '(아래)'·'뒷면'·'이면'·'반대면'·'(반대쪽)'·'밑면'·'BACK SIDE'·'OPP SIDE'·'FROM BACK'·괄호 없는 'FAR SIDE'
+BOTTOM0_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|BOTTOM|BACK\s*SIDE", re.I)
+# 새 낱말은 자리파기·카운터보어 글에서만, '반대면 동일'·'밑면 기준'·'FAR SIDE C0.5'처럼 다른 뜻으로 쓴 것은 빼고
+BOTTOM1_RE = re.compile(r"반대\s*면|\(\s*반대\s*쪽\s*\)|밑면|OPP(?:OSITE|\.)?\s*SIDE|FROM\s*(?:THE\s*)?BACK|(?<!\()FAR\s*SIDE(?!\s*\))", re.I)
+
+
+def _bottom1(s):
+    m = BOTTOM1_RE.search(s)
+    if m and re.search(r"⌴|카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE|SPOT\s*FACE|S\.?F\b", s, re.I) and not re.match(r"\s*(동일|기준|평탄|같|C\s*\d|ONLY|SAME)", s[m.end():], re.I):
+        return m
+    return None
+
+
+class _Bottom:
+    def search(self, s):
+        return BOTTOM0_RE.search(s) or _bottom1(s)
+
+
+BOTTOM_RE = _Bottom()
 HEIGHT_RE = re.compile(r"(?:높이|HEIGHT|H)\s*[:=]?\s*" + NUM, re.I)
 BOSS_RE = re.compile(r"보스|BOSS", re.I)
 ISLAND_RE = re.compile(r"섬|ISLAND", re.I)
@@ -251,10 +269,19 @@ def _split_texts(texts, warn):
         lead = re.search(r"(⌴|카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE)\s*$", a, re.I)
         a2 = a[:lead.start()] if lead else a
         # 면 표시('(아래)'·'뒷면'·'(뒤쪽)')는 두 쪽 모두에
+        # 관통 구멍은 어느 면에서 보아도 같아 면 표시는 자리에만 둔다(관통 구멍에 '(아래)'를 붙이면 아랫면 숨은 원만 찾다 구멍을 잃는다)
         marks = [m.group(0) for m in (BOTTOM_RE.search(s), BACK_RE.search(s)) if m]
+        thru_a = bool(THRU_RE.search(a)) and not _find_depth(a)
         keep = lambda x: x + "".join(" " + m for m in marks if m not in x)
-        out.append(_with_text(t, keep(re.sub(r"[,;\s]+$", "", a2))))
-        out.append(_with_text(t, keep(((lead.group(1) + " " if lead else "") + b + ("" if CBORE_RE.search(b) or lead else " 자리파기")).strip())))
+
+        def drop(x):
+            for m in marks:
+                x = x.replace(m, " ", 1)
+            return re.sub(r"[,;\s]+$", "", re.sub(r"\s+", " ", x)).strip()
+        A = re.sub(r"[,;\s]+$", "", a2)
+        Bt = ((lead.group(1) + " " if lead else "") + b + ("" if CBORE_RE.search(b) or lead else " 자리파기")).strip()
+        out.append(_with_text(t, drop(A) if thru_a else keep(A)))
+        out.append(_with_text(t, keep(Bt)))
     return out
 
 
