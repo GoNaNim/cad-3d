@@ -146,3 +146,12 @@ def test_back_spot_and_fit_forms():
     assert ft("2-Ø10(H7) 깊이 12") == "10H7"
     assert ft("2-Ø10 깊이 12 H7") == "10H7"
     assert ft("2-Ø10 ⁺⁰·⁰¹⁵₀ 깊이 12") == "10+0.015/0"
+
+
+def test_orphan_bottom_circle_asks_and_back_spot():
+    here = os.path.join(os.path.dirname(__file__), "..", "samples", "threads")
+    _, r = convert(os.path.join(here, "아래-주기없음.dxf"))
+    assert sum("아랫면에서 뚫은 구멍" in c["물음"] for c in r["고르기"]) == 4
+    x, r = convert(os.path.join(here, "뒷면자리-반대면.dxf"))
+    import math
+    assert not r["고르기"] and abs(x.Volume() - (80 * 60 * 20 - 4 * math.pi * 3.3 ** 2 * 20 - 4 * math.pi * (5.5 ** 2 - 3.3 ** 2) * 6.5)) < 1
