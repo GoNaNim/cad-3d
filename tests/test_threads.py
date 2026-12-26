@@ -131,3 +131,18 @@ def test_bolt_and_spot_one_line():
     assert r[0][0] == "tap" and r[0][2] == 9 and w
     # PCD 글의 탭은 탭
     assert p("PCD Ø20 2-M6×1 관통")[0][0][0] == "tap"
+
+
+def test_back_spot_and_fit_forms():
+    from dxf3d.notes import parse_notes_at
+    from dxf3d.partinfo import read_part_info
+    from dxf3d.reader import Text
+    def sd(s):
+        return " ".join(f"{n.dia:g}{'T' if n.depth is None else format(n.depth, 'g')}{n.side[0]}" for n in parse_notes_at([Text(s, (0, 0), "0")], lambda m: None))
+    for s in ["4-Ø6.6 관통, 뒷면 Ø11 자리파기 깊이 6.5", "4-Ø6.6 관통, 반대면 Ø11 자리파기 깊이 6.5", "4-Ø6.6 THRU ⌴Ø11 ↧6.5 OPP SIDE",
+              "4-Ø6.6 THRU, C'BORE Ø11 DP 6.5 FROM BACK", "4-Ø6.6 관통, Ø11 자리파기 깊이 6.5 (밑면)", "4-Ø6.6 THRU, Ø11 C'BORE 6.5 DP FAR SIDE"]:
+        assert sd(s) == "6.6Tt 116.5b", (s, sd(s))
+    ft = lambda s: " ".join(f"{f['d']:g}{f['tol']}" for f in read_part_info([Text(s, (0, 0), "0")])["fits"])
+    assert ft("2-Ø10(H7) 깊이 12") == "10H7"
+    assert ft("2-Ø10 깊이 12 H7") == "10H7"
+    assert ft("2-Ø10 ⁺⁰·⁰¹⁵₀ 깊이 12") == "10+0.015/0"
