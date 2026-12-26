@@ -18,7 +18,9 @@ import cadquery as cq
 import ezdxf
 
 from .geom2d import build_graph, find_cycles, point_in_poly
-from .notes import COARSE, parse_notes, parse_notes_at, parse_thickness, tap_drill_of
+from .notes import parse_notes, parse_notes_at, parse_thickness, tap_drill_of
+from .numtext import dotted, odd_unit
+from .threads import coarse_of
 from .dimcheck import can_fix, dim_scale, odd_dims, plan_fix, read_dims, refine_scale, text_dims
 from .holetable import is_grid_table, read_hole_tables
 from .partinfo import read_part_info
@@ -325,7 +327,7 @@ def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, t
         vs = [(ls, ax) for ls, ax in views2 if ls]
         c = []
         for n, hs in amb:
-            if f not in hs:
+            if f not in hs or getattr(n, "unread", False):
                 continue
             want = T if n.depth is None else _r(fl + n.depth)
             if vs and all(seen_depth(ls, f.center[ax], f.dia / 2, want) for ls, ax in vs):
@@ -418,6 +420,21 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     sheet = read_sheet(doc, DEFAULT_IGNORE if ignore is None else ignore)
     if not sheet.items:
         raise ConvertError("읽을 수 있는 선이 없습니다.")
+    # 소수 쉼표는 여기서 한 번에 점으로 바꿔 두께·주기·공차·치수·구멍표가 모두 같은 값을 읽게 한다
+    commas = []
+    for t in sheet.texts:
+        v = dotted(t.text)
+        if v != t.text:
+            commas.append(f"'{t.text}' → {v}")
+            t.text = v
+    for dd_ in sheet.dims:
+        v = dotted(dd_.get("text", ""))
+        if v != dd_.get("text", ""):
+            commas.append(f"'{dd_['text']}' → {v}")
+            dd_["text"] = v
+    commas = list(dict.fromkeys(commas))
+    if commas:
+        warn(f"쉼표를 소수점으로 읽었습니다: {', '.join(commas[:5])}{f' 외 {len(commas) - 5}개' if len(commas) > 5 else ''}. 맞는지 확인해 주세요.")
     # 구멍 좌표표: 표 칸 글은 주기·척도 숫자로 따로 읽지 않는다
     hole_tables = read_hole_tables(sheet.texts)
     table_used = set().union(*[t["used"] for t in hole_tables]) if hole_tables else set()
@@ -429,9 +446,6 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     views = [v for v in views if not is_grid_table(v, sheet.texts)]
     label_views(views, texts, warn)
     plan, front, first_angle = pick_plan_front(views, texts, warn)
-    # 단위: 도면 숫자를 mm로 읽는다. 인치로 적힌 도면이면 크기가 25.4배 어긋나므로 알린다
-    if any(re.match(r"^\s*(?:(?:UNIT|단위)\s*:?\s*)?(?:INCH(?:ES)?|IN\.|인치)\s*$", t.text, re.I) for t in texts):
-        warn("도면 단위가 인치로 적혀 있습니다. 숫자를 mm로 읽었으므로 인치 도면이면 크기가 25.4배 작게 나옵니다. --scale 에 25.4를 곱해 넣어 주세요.")
     if plan is None:
         raise ConvertError("평면도를 찾지 못했습니다.")
     side_view, side_kind = pick_side(views, plan, front, first_angle)
@@ -440,6 +454,24 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
     # 도면 전체 물음은 보고서 '고르기'에 남기고, 고르기 전에는 만들지 않는다(--pick으로 골라 다시 돌림)
     pick = pick or {}
     sheet_pending = []
+    # 단위: 도면 숫자를 mm로 읽는다. 파일이나 글에 다른 단위가 적혀 있으면 25.4배처럼 크게 어긋나므로 고르게 하고, 다른 단위면 만들지 않는다
+    inch_text = any(re.match(r"^\s*(?:(?:UNIT|단위)\s*:?\s*)?(?:INCH(?:ES)?|IN\.|인치)\s*$", t.text, re.I) for t in texts)
+    span = max(max(it.bbox[k + 2] for it in sheet.items) - min(it.bbox[k] for it in sheet.items) for k in (0, 1))
+    try:
+        ins = int(doc.header.get("$INSUNITS", 0) or 0)
+    except Exception:
+        ins = 0
+    unit = {"name": "인치"} if inch_text else odd_unit(ins, span)
+    if unit and unit.get("wrong"):
+        assumptions.append(f"파일에 단위가 {unit['name']}로 적혀 있지만 그 단위면 {span * unit['mm'] / 1000:.3g} m짜리라 mm로 읽었습니다.")
+    elif unit:
+        if pick.get("unit") == "other":
+            raise ConvertError(f"{unit['name']} 도면은 읽지 못합니다. CAD에서 mm로 바꿔 저장한 뒤 다시 열어 주세요.")
+        choices.append({"물음": f"{'도면 글에' if inch_text else '파일에'} 단위가 {unit['name']}로 적힘. 도면의 숫자는?", "보기": ["mm: mm", f"other: {unit['name']}"],
+                        "키": "unit", "고름": "mm" if pick.get("unit") == "mm" else None})
+        if pick.get("unit") != "mm":
+            sheet_pending.append("unit")
+            warn(f"단위가 {unit['name']}로 적혀 있습니다. 숫자를 mm로 읽어도 되면 --pick unit=mm 으로 다시 돌려 주세요.")
 
     def nice(x):
         return f"1:{x:g}" if x >= 1 else f"{1 / x:g}:1"
@@ -502,7 +534,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         main.is_main, main.depth, main.source = True, 0.0, "본체"
 
     # ---- 두께
-    t_text = parse_thickness(texts)
+    t_text = parse_thickness(texts, warn)
     # 정면도가 단면도(아래에 '단면 A-A' 이름표)면 자른 면 앞쪽 형상이 빠져 있다: 그대로 읽되 꼭 확인하게 알린다
     if front is not None and any(re.match(r"^\s*(단면|SECTION)\s*[A-Z]\s*[-–]\s*[A-Z]\s*$", t.text, re.I) and
                                  front.bbox[0] - 5 <= t.pos[0] <= front.bbox[2] + 5 and front.bbox[1] - 25 < t.pos[1] < front.bbox[1]
@@ -859,7 +891,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     # 같은 지름에 깊이가 다른 구멍 주기가 같은 원들에 걸리면, 원마다 어느 주기인지 정면·측면 숨은선으로 가른다
     def depth_key(n):
-        return ("T" if n.depth is None else n.depth, _tap_key(n))
+        return ("?" if getattr(n, "unread", False) else "T" if n.depth is None else n.depth, _tap_key(n))
 
     def conflict(n, hits):
         return hole_like(n) and not getattr(n, "pin", None) and any(
@@ -1023,6 +1055,13 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                     f.source = f"주기 '{n.text}'(기초 구멍 깊이 없음)"
                 if (f.side == "bottom" or f in back_faces) and f not in faces:
                     faces.append(f)          # 아래·뒤에서 낸 탭도 만든다
+                continue
+            if getattr(n, "unread", False):
+                # 깊이 낱말은 있는데 못 읽음: 관통으로 만들지 않고 묻는다
+                if f.depth is None:
+                    ask(f, f"'{n.text}': 깊이를 읽지 못함", [("관통", THRU), ("깊이 직접 넣기", None)])
+                if (f.side == "bottom" or f in back_faces) and f not in faces:
+                    faces.append(f)
                 continue
             d = THRU if n.depth is None else n.depth
             if f.depth is not None and f.source.startswith("주기") and f.depth != d:
@@ -1440,10 +1479,10 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         if not ar:
             continue
         size = "M" + f"{round(2 * ar, 1):g}"
-        f.tap = {"size": size, "pitch": COARSE.get(size), "tap_depth": None, "note": "나사 표시(3/4 원호)"}
-        if not f.tap["pitch"]:
-            warn(f"{f.label()} 둘레의 나사 표시(바깥지름 Ø{_r(2 * ar):g})가 보통 나사 크기가 아닙니다. 탭 크기를 확인해 주세요.")
-            f.tap["pitch"] = 1.0
+        if not coarse_of(size):
+            warn(f"{f.label()} 둘레의 나사 표시(바깥지름 Ø{_r(2 * ar):g})가 보통 나사 크기가 아니라 나사로 만들지 않았습니다. 탭 크기를 확인해 주세요.")
+            continue
+        f.tap = {"size": size, "pitch": coarse_of(size), "tap_depth": None, "note": "나사 표시(3/4 원호)"}
         warn(f"{f.label()}에 나사 표시({size})가 있지만 탭 주기가 없습니다. 탭 깊이·피치를 확인해 주세요.")
     # ---- 탭: 기초 구멍 깊이를 끝내 모르면 고르게, 탭 깊이가 없으면 알린다
     for f in faces:

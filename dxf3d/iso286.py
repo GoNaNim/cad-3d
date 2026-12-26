@@ -59,6 +59,11 @@ def fit_deviation(size, code):
             use_d = i > 0 and (g <= 7 or (l not in ("p", "s") and g <= 8)) and (g - 1) in IT
             d = it - IT[g - 1][i] if use_d else 0
             up = -ei_of() + d; lo = up - it
+            # 3 mm 넘는 구멍의 N9~N11은 ES = 0(키홈 폭 8N9 = 0/−0.036). K9부터는 규격에 값이 없다
+            if i > 0 and g > 8 and l == "n":
+                up, lo = 0, -it
+            if i > 0 and g > 8 and l == "k":
+                return None
         else:
             return None
     return up / 1000, lo / 1000

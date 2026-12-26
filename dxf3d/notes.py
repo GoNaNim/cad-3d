@@ -17,8 +17,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-NUM = r"(\d+(?:\.\d+)?)"
+from .numtext import odd
+from .threads import coarse_of
+
+NUM = r"(\d+(?:\.\d+)?|\.\d+)"
 DEPTH_RE = re.compile(r"(?:깊이|DEPTH|DP|DEEP|↧|↓)\s*[:=]?\s*" + NUM, re.I)
+DEPTH_WORD_RE = re.compile(r"깊이|DEPTH|↧|(?<![A-Za-z])DEEP(?![A-Za-z])|(?<![A-Za-z])DP(?![A-Za-z])", re.I)
 THRU_RE = re.compile(r"관통|THRU|THROUGH", re.I)
 # 개수를 뒤에 쓰는 도면: 'Ø9 4개', 'Ø9 THRU 4 PLCS', 'Ø9 (4)'
 COUNT2_RE = re.compile(r"(\d+)\s*(?:개|EA|PLACES?|PLCS?|군데|HOLES?)(?![A-Za-z])|\(\s*(\d+)\s*\)\s*$", re.I)
@@ -56,7 +60,6 @@ DRILL_RE = re.compile(r"드릴|기초\s*구멍|밑\s*구멍|DRILL|TAP\s*DRILL|�
 TAPWORD_RE = re.compile(r"탭|TAP", re.I)
 # 왼나사: CAM 탭 사이클은 오른나사만 내므로 알린다
 LH_RE = re.compile(r"(^|[^A-Za-z])LH([^A-Za-z]|$)|왼\s*나사|좌\s*나사|LEFT[-\s]*HAND", re.I)
-COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75, "M14": 2.0, "M16": 2.0, "M20": 2.5, "M24": 3.0}
 # 탭 기초 구멍(보통 나사, 웹 CAD 구멍 마법사·CAM과 같은 값). 없는 크기는 지름 − 피치
 TAP_DRILL = {"M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0, "M8": 6.8, "M10": 8.5, "M12": 10.2, "M16": 14.0}
 
@@ -110,9 +113,14 @@ def xthread(s):
 
 
 def tap_drill_of(size, pitch):
-    if (not pitch or pitch == COARSE.get(size)) and size in TAP_DRILL:
+    """기초 구멍. 표에 없으면 지름 − 피치, 피치도 모르면 None."""
+    std = coarse_of(size)
+    p = pitch or std
+    if not p:
+        return None
+    if p == std and size in TAP_DRILL:
         return TAP_DRILL[size]
-    return round((float(size[1:]) - (pitch or COARSE.get(size) or 1)) * 10) / 10
+    return round((float(size[1:]) - p) * 10) / 10
 
 
 def _size_name(v):
@@ -149,9 +157,10 @@ class Note:
     major: float = 0.0
     drill_est: float = 0.0
     key_depth: float | None = None    # 키홈 지름 방향 깊이
+    unread: bool = False              # 깊이 낱말은 있는데 mm로 읽지 못함(관통으로 만들지 않고 묻는다)
 
 
-def parse_thickness(texts):
+def parse_thickness(texts, warn=lambda _m: None):
     found = []
     for t in texts:
         if HOLE_RE.search(t.text) or SIZE_RE.search(t.text):
@@ -159,18 +168,55 @@ def parse_thickness(texts):
         for rx in THICK_RE:
             m = rx.search(t.text)
             if m:
-                found.append((float(m.group(1)), t.text))
+                if odd(t.text, m, "thick"):
+                    warn(f"두께 글 '{t.text}'을 mm로 읽을 수 없어 쓰지 않았습니다. 두께를 확인해 주세요.")
+                else:
+                    found.append((float(m.group(1)), t.text))
                 break
     return found
+
+
+def _depth_before(s):
+    """숫자가 앞에 오는 꼴: 'Ø10 12 DEEP 4 PLACES', 'Ø10 12DP'. 낱말 뒤에 깊이 숫자가 또 있으면('Ø11 DP 6') 뒤의 것이 깊이다."""
+    m = re.search(r"(?:^|\s)(\d+(?:\.\d+)?|\.\d+)\s*(?:mm)?\s*(?:DEEP|DP)(?![A-Za-z])", s, re.I)
+    if not m:
+        return None
+    before, after = s[:m.start()].strip(), s[m.end():]
+    if re.search(r"[Ø⌀∅×*/~∼\-–,]$|(?:^|[^A-Za-z])(?:M|x|to|or)$|또는$|(?:^|\s)[\d.]+$", before, re.I):
+        return None  # 지름, 범위의 뒤쪽, 띄어 쓴 숫자
+    if re.match(r"^\s*[:=]?\s*\.?\d", after) and not re.match(r"^\s*\d+\s*-?\s*(?:EA|PL|HOLES?|X(?![A-Za-z\d])|개|곳|군데)", after, re.I):
+        return None
+    return m
+
+
+def _find_depth(s):
+    return _depth_before(s) or DEPTH_RE.search(s)
+
+
+def _depth_in(part):
+    m = _find_depth(part)
+    return None if odd(part, m, True) else m
 
 
 def parse_notes(texts, warn):
     notes = []
     for t in texts:
         s = t.text.strip()
-        d = DEPTH_RE.search(s)
+        d0 = _find_depth(s)
         thru = THRU_RE.search(s)
+        # 깊이라고 적혔는데 숫자를 mm로 읽을 수 없으면(인치, cm, 분수, 범위, 숫자 없음) 앞 숫자만 쓰거나 관통으로 만들지 않는다
+        bad = odd(s, d0, True) or (not d0 and not thru and bool(DEPTH_WORD_RE.search(s)))
+        d = None if bad else d0
+        if bad and thru:
+            warn(f"'{s}': 깊이를 mm로 읽을 수 없어 관통만 읽었습니다. 깊이를 확인해 주세요.")
         hm, hole = HEIGHT_RE.search(s), HOLE_RE.search(s)
+        # 지름을 mm로 읽을 수 없으면(Ø1/2", Ø12.5 inch) 그 주기는 쓰지 않는다. 나사 규격의 인치는 아래 xthread가 읽는다
+        if hole and odd(s, hole):
+            warn(f"'{s}': 지름을 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 지름과 깊이를 확인해 주세요.")
+            continue
+        if hm and odd(s, hm, True) and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
+            warn(f"'{s}': 높이를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다.")
+            continue
         if hm and hole and (BOSS_RE.search(s) or ISLAND_RE.search(s)):
             notes.append(Note("island" if ISLAND_RE.search(s) else "boss", s, 0.0, dia=float(hole.group(2)),
                               count=int(hole.group(1) or 0), height=float(hm.group(1))))
@@ -181,8 +227,8 @@ def parse_notes(texts, warn):
             dm_ = DRILL_RE.search(s)
             di = dm_.start() if dm_ else -1
             tap_part, drill_part = (s[:di], s[di:]) if di > xt["m"].start() else (s, "")
-            td, tthru = DEPTH_RE.search(tap_part), bool(THRU_RE.search(tap_part))
-            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), DEPTH_RE.search(drill_part)
+            td, tthru = _depth_in(tap_part), bool(THRU_RE.search(tap_part))
+            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), _depth_in(drill_part)
             c2 = COUNT2_RE.search(s[xt["m"].end():])
             notes.append(Note("tap", s, None if tthru else (float(dd.group(1)) if dd else None),
                               count=xt["count"] or int((c2 and (c2.group(1) or c2.group(2))) or 0), size=xt["size"], pitch=xt["pitch"],
@@ -193,14 +239,14 @@ def parse_notes(texts, warn):
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
         tm = _tap_search(s)
-        if tm and float(tm.group(2)) <= 64 and not DRILL_RE.search(s[:tm.start()]) and (d or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
+        if tm and float(tm.group(2)) <= 64 and not DRILL_RE.search(s[:tm.start()]) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
             dm_ = DRILL_RE.search(s)
             di = dm_.start() if dm_ else -1
             tap_part, drill_part = (s[:di], s[di:]) if di > tm.start() else (s, "")
             size = _size_name(float(tm.group(2)))
-            pitch = float(tm.group(3)) if tm.group(3) else COARSE.get(size)
-            td, tthru = DEPTH_RE.search(tap_part), bool(THRU_RE.search(tap_part))
-            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), DEPTH_RE.search(drill_part)
+            pitch = float(tm.group(3)) if tm.group(3) else coarse_of(size)
+            td, tthru = _depth_in(tap_part), bool(THRU_RE.search(tap_part))
+            dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), _depth_in(drill_part)
             c2 = COUNT2_RE.search(s[tm.end():])
             notes.append(Note("tap", s, None if tthru else (float(dd.group(1)) if dd else None),
                               count=int(tm.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0), size=size, pitch=pitch,
@@ -210,11 +256,13 @@ def parse_notes(texts, warn):
             continue
         # 기초 구멍 줄만 따로 적힌 경우('드릴 Ø5 깊이 15'): 가까운 탭 줄에 붙인다(parse_notes_at에서)
         if hole and DRILL_RE.search(s):
-            notes.append(Note("drill", s, None if (thru and not d) else (float(d.group(1)) if d else None), dia=float(hole.group(2))))
+            notes.append(Note("drill", s, float(d.group(1)) if d else None, dia=float(hole.group(2)), unread=bad and not thru))
             continue
-        if hole and CSK_RE.search(s) and not d:
-            # 접시 각도: '×82°'·'82%%d'·'82도'(없으면 90°)
-            ang = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|%%d|도)", s, re.I)
+        if hole and CSK_RE.search(s) and not d0:
+            # 접시 각도: '×82°'·'82%%d'·'82도'·'각도 82'(없으면 90°)
+            ang = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|%%d|도)", s, re.I) or re.search(r"(?:각도|ANGLE)\s*[:=]?\s*(\d+(?:\.\d+)?)", s, re.I)
+            if (not (30 < float(ang.group(1)) < 150)) if ang else re.search(r"각도|ANGLE|°", s, re.I):
+                warn(f"'{s}': 접시 각도를 읽을 수 없어 90°로 만들었습니다. 각도를 확인해 주세요.")
             a = float(ang.group(1)) if ang and 30 < float(ang.group(1)) < 150 else 90.0
             notes.append(Note("csk", s, 0.0, dia=float(hole.group(2)), count=int(hole.group(1) or 0), angle=a))
             continue
@@ -225,23 +273,31 @@ def parse_notes(texts, warn):
             kd = float(d.group(1)) if d else float(sz.group(2)) if sz else None
             notes.append(Note("keyway", s, 0.0, width=width, key_depth=kd))
             continue
-        if not (d or thru):
+        if bad and not thru and not hole:
+            if SIZE_RE.search(s) or STEP_RE.search(s) or SLOT_RE.search(s):
+                warn(f"'{s}': 깊이를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 깊이를 확인해 주세요.")
+            continue
+        if not (d or thru or bad):
+            continue
+        if not hole and (odd(s, SIZE_RE.search(s)) or (STEP_RE.search(s) and odd(s, WIDTH_RE.search(s), True))):
+            warn(f"'{s}': 크기를 mm로 읽을 수 없어 이 주기를 쓰지 않았습니다. 크기를 확인해 주세요.")
             continue
         side = "bottom" if BOTTOM_RE.search(s) else "top"
-        depth = None if (thru and not d) else float(d.group(1))
+        depth = float(d.group(1)) if d else None
+        unread = bad and not thru
         m = HOLE_RE.search(s)
         if m:
             c2 = COUNT2_RE.search(s[m.end():])
             cnt = int(m.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0)
-            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=cnt, cbore=bool(CBORE_RE.search(s))))
+            notes.append(Note("hole", s, depth, dia=float(m.group(2)), count=cnt, cbore=bool(CBORE_RE.search(s)), unread=unread))
             continue
         if STEP_RE.search(s) and WIDTH_RE.search(s):
-            notes.append(Note("step", s, depth, width=float(WIDTH_RE.search(s).group(1))))
+            notes.append(Note("step", s, depth, width=float(WIDTH_RE.search(s).group(1)), unread=unread))
             continue
         m = SIZE_RE.search(s)
         if m:
             size = tuple(sorted((float(m.group(1)), float(m.group(2)))))
-            notes.append(Note("slot" if SLOT_RE.search(s) else "rect", s, depth, size=size))
+            notes.append(Note("slot" if SLOT_RE.search(s) else "rect", s, depth, size=size, unread=unread))
             continue
         warn(f"깊이 지시를 읽었지만 어느 형상인지 알 수 없습니다: '{s}'")
     return notes
@@ -273,6 +329,10 @@ def parse_notes_at(texts, warn):
         if n.kind == "tap":
             if n.drill is None:
                 n.drill = n.drill_est if n.std else tap_drill_of(n.size, n.pitch)
+            if n.drill is None:
+                n.kind = "used"
+                warn(f"탭 '{n.text}': {n.size}의 피치를 몰라 나사로 만들지 않았습니다. 피치와 기초 구멍 지름을 확인해 주세요.")
+                continue
             if n.through:
                 n.depth = None
     return [x for x in out if x.kind != "used"]
