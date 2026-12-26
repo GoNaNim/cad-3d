@@ -85,3 +85,49 @@ def test_two_threads_in_one_note_warns():
     w = []
     parse_notes([_T("M6x1 깊이 6, M8x1.25 깊이 9")], w.append)
     assert any("둘 이상" in x for x in w)
+
+
+@pytest.mark.parametrize("name,word", [("부분나사-관통드릴", "드릴은 관통인데"), ("섞임-위아래만남", "나사가 둘 이상")])
+def test_through_drill_partial_or_meeting_warns(name, word):
+    # 관통 드릴 + 부분 나사, 위·아래 다른 나사가 만난 구멍: 끝까지 한 나사로 말없이 읽지 않고 알린다
+    _, rep = convert(os.path.join(HERE, name + ".dxf"))
+    assert any(word in w for w in rep["경고"]) or rep["고르기"]
+
+
+@pytest.mark.parametrize("text,td,d", [
+    ("Ø5 ↧13 M6x1.0-6H ↧9", 9.0, 13.0), ("Ø5 깊이 13, M6x1 깊이 9", 9.0, 13.0), ("Ø5 DRILL 13 DEEP, M6x1 TAP 9 DEEP", 9.0, 13.0),
+    ("M6x1 탭 깊이 6, Ø5 관통", 6.0, None), ("M6x1 DP6 THRU DRILL", 6.0, None), ("M6x1 깊이 9 / 드릴 Ø5 깊이 13", 9.0, 13.0),
+])
+def test_drill_first_and_thru_drill(text, td, d):
+    from dxf3d.notes import parse_notes
+    (n,) = parse_notes([_T(text)], lambda m: None)
+    assert (n.kind, n.tap_depth, n.depth, n.through) == ("tap", td, d, False)
+
+
+@pytest.mark.parametrize("text,kind,td", [
+    ("4-Ø6.6 관통 (M6 볼트용)", "hole", None), ("Ø6.6 THRU FOR M6 SCREW", "hole", None), ("Ø6.6 깊이 10 (M6용)", "hole", None),
+    ("4-M6×1 깊이 9 PCD Ø30", "tap", 9.0), ("M6 깊이 9, Ø9 자리파기 깊이 2", "tap", 9.0),
+])
+def test_big_dia_is_not_tap_drill(text, kind, td):
+    # 호칭보다 큰 Ø(볼트 구멍·PCD·자리파기)는 기초 구멍이 아니다
+    from dxf3d.notes import parse_notes
+    n = parse_notes([_T(text)], lambda m: None)[0]
+    assert n.kind == kind and (kind != "tap" or (n.tap_depth == td and n.drill in (None, 5.0)))
+
+
+def test_bolt_and_spot_one_line():
+    from dxf3d.notes import parse_notes
+    from dxf3d.reader import Text
+    def p(s):
+        w = []
+        return [(n.kind, n.depth, n.tap_depth) for n in parse_notes([Text(s, (0, 0), "0")], w.append)], w
+    # 한 줄 카운터보어: 관통 구멍 + 자리 깊이(자리 깊이가 구멍 깊이가 되지 않게)
+    assert p("4-Ø6.6 관통, Ø11 자리파기 깊이 6.5")[0] == [("hole", None, None), ("hole", 6.5, None)]
+    assert p("4-Ø6.6 THRU C'BORE Ø11 DP 6.5 FOR M6 SHCS")[0] == [("hole", None, None), ("hole", 6.5, None)]
+    # 볼트용 글은 탭 아님
+    assert p("4-Ø8 관통 (M6 볼트용)")[0] == [("hole", None, None)]
+    # 자리 + 탭 한 글: 나사 깊이는 M 뒤, 알림
+    r, w = p("2-Ø7 자리파기 깊이 2, M6 깊이 9")
+    assert r[0][0] == "tap" and r[0][2] == 9 and w
+    # PCD 글의 탭은 탭
+    assert p("PCD Ø20 2-M6×1 관통")[0][0][0] == "tap"
