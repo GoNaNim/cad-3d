@@ -251,10 +251,20 @@ def parse_notes(texts, warn):
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
         tm = _tap_search(s)
-        if tm and float(tm.group(2)) <= 64 and not DRILL_RE.search(s[:tm.start()]) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
-            dm_ = DRILL_RE.search(s)
-            di = dm_.start() if dm_ else -1
-            tap_part, drill_part = (s[:di], s[di:]) if di > tm.start() else (s, "")
+        if tm and float(tm.group(2)) <= 64 and (not DRILL_RE.search(s[:tm.start()]) or re.search(r"[Ø⌀]\s*\d", s[:tm.start()])) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
+            # 드릴을 먼저 적은 주기('Ø5 ↧13 M6x1 ↧9', 'Ø5 깊이 13, M6x1 깊이 9'): 나사 앞은 기초 구멍, 뒤는 나사
+            pre = s[:tm.start()]
+            drill_first = bool(re.search(r"[Ø⌀]\s*\d", pre))
+            # 나사 뒤의 기초 구멍 부분: '드릴' 글, 'Ø5', 'THRU DRILL'(관통 드릴) 가운데 가장 앞
+            rest = s[tm.end():]
+            cuts = [m.start() + tm.end() for m in (DRILL_RE.search(rest), re.search(r"[Ø⌀]\s*\d", rest), re.search(r"(관통|THRU)\s*(DRILL|드릴)", rest, re.I)) if m]
+            di = min(cuts) if cuts else -1
+            if drill_first:
+                tap_part, drill_part = s[tm.start():], pre
+            else:
+                tap_part, drill_part = (s[:di], s[di:]) if di >= 0 else (s, "")
+            ms = list(THREAD_ANY.finditer(s))
+            own = s[:ms[1].start()] if len(ms) > 1 else s
             size = _size_name(float(tm.group(2)))
             # 피치는 'M8×1'뿐 아니라 'M8 P1.0'·'M8 피치 1'·'M8 PITCH 1'로도 적는다
             pw = None if tm.group(3) else PITCH_WORD.match(s[tm.end():])
@@ -268,7 +278,7 @@ def parse_notes(texts, warn):
                               count=int(tm.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0), size=size, pitch=pitch,
                               tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
                               drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None,
-                              lh=_lh_of(s, warn)))
+                              lh=_lh_of(own, warn)))
             continue
         # 기초 구멍 줄만 따로 적힌 경우('드릴 Ø5 깊이 15'): 가까운 탭 줄에 붙인다(parse_notes_at에서)
         if hole and DRILL_RE.search(s):

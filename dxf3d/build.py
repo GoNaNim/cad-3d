@@ -1552,6 +1552,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         elif f.depth != THRU and not f.tap["tap_depth"]:
             f.tap["tap_depth"] = f.depth
             warn(f"탭 {f.tap['size']} ({f.label()})의 나사 깊이가 도면에 없어 기초 구멍 깊이 {f.depth:g}까지 나사로 봤습니다.")
+        elif f.depth == THRU and (f.tap.get("tap_depth") or 0) > 0:
+            # 드릴은 관통, 나사는 일부: 3D와 CAM은 관통 구멍의 나사를 끝까지 내므로 알린다
+            warn(f"탭 {f.tap['size']} ({f.label()}): 드릴은 관통인데 나사 깊이 {f.tap['tap_depth']:g}가 적혀 있습니다. 3D와 CAM은 관통 구멍의 나사를 끝까지 냅니다. 나사 깊이를 확인해 주세요.")
 
     # ---- 주기 깊이 ↔ 그린 깊이(웹과 같은 규칙): 투상도에 그 형상의 벽(숨은선·외형선)이 그려져 있으면, 벽이 끝나는 높이나
     #      바닥선 높이 가운데 주기 깊이와 맞는 것이 있어야 한다. 그림이 있는데 맞는 것이 없으면 묻는다(글만 고친 도면)
