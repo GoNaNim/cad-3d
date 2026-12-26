@@ -99,6 +99,10 @@ def read_part_info(texts, warn=lambda s: None):
             shaft = bool(re.search(r"축|SHAFT", s, re.I))
             if m.group(2):
                 code = m.group(2)
+                # 괄호 안 등급('Ø10(H7)')은 표에 있는 흔한 끼워맞춤 등급(IT5~11)일 때만: '(A1)'·'(SS41)'는 아님
+                paren = re.sub(r"^[\d.]+", "", m.group(0)[re.search(r"\d", m.group(0)).start():]).lstrip().startswith("(")
+                if paren and not (fit_deviation(d, code) and 5 <= int(re.sub(r"^[A-Za-z]+", "", code)) <= 11):
+                    continue
                 if re.fullmatch(r"[A-Za-z]{1,2}\d{1,2}", code) and not re.match(r"(M|DP|R|C|T|EA|PC)", code, re.I):
                     put_fit("hole" if code[0].isupper() else "shaft", d, code, s)
                     # 등급 뒤 괄호 숫자(H7(+0.021/0))가 그 등급의 표 값과 다르면 글 하나가 틀린 것
@@ -117,10 +121,10 @@ def read_part_info(texts, warn=lambda s: None):
                 put_fit("shaft" if shaft else "hole", d, f"{'+' if a > 0 else ''}{a:g}/{'+' if b > 0 else ''}{b:g}", s)
         # 깊이 뒤에 적은 등급('2-Ø10 깊이 12 H7'): 지름 하나에 따로 떨어진 등급 하나면 그 지름의 끼워맞춤
         ds = list(re.finditer(r"Ø\s*(\d+(?:\.\d+)?)", s))
-        gs = [g for g in re.finditer(r"(?<![A-Za-z\d.Ø])\(?([A-Za-z]{1,2}\d{1,2})\)?(?![\d.A-Za-z])", s)
-              if not re.match(r"(M|DP|R|C|T|EA|PC|N)", g.group(1), re.I) and ds and g.start() > ds[0].start()]
-        if len(ds) == 1 and len(gs) == 1 and not any(abs(f["d"] - float(ds[0].group(1))) < 1e-6 for f in fits) and fit_deviation(float(ds[0].group(1)), gs[0].group(1)):
-            put_fit("hole" if gs[0].group(1)[0].isupper() else "shaft", float(ds[0].group(1)), gs[0].group(1), s)
+        # 등급은 깊이·관통 바로 뒤에 있을 때만('SEE D9'·'DETAIL E6'·'철근 D10'은 아님), 나사 글은 빼고, 흔한 끼워맞춤 등급(IT5~11)만
+        gs = [] if re.search(r"(?<![A-Za-z])M\s*\d", s) else [g.group(1) + g.group(2) for g in re.finditer(r"(?:(?:깊이|DEPTH|DP|↧)\s*[=:]?\s*\d+(?:\.\d+)?|관통|THRU)\s*\(?([A-Za-z]{1,2})(\d{1,2})\)?(?![\d.A-Za-z])", s, re.I) if 5 <= int(g.group(2)) <= 11]
+        if len(ds) == 1 and len(gs) == 1 and not any(abs(f["d"] - float(ds[0].group(1))) < 1e-6 for f in fits) and fit_deviation(float(ds[0].group(1)), gs[0]):
+            put_fit("hole" if gs[0][0].isupper() else "shaft", float(ds[0].group(1)), gs[0], s)
         lm = LEN_TOL.match(s)
         if lm:
             len_tols.append({"value": float(lm.group(1)), "tol": _clean(lm.group(2)) if lm.group(2) else f"{_clean(lm.group(3))}/{_clean(lm.group(4))}", "text": s})

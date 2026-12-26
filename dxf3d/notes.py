@@ -39,7 +39,24 @@ SLOT_RE = re.compile(r"슬롯|장공|SLOT", re.I)
 THICK_RE = [re.compile(r"(?:^|[\s,(])[tT]\s*=?\s*" + NUM + r"(?![\d.×xX])"),
             re.compile(r"(?:두께|THK|THICKNESS)\s*[:=]?\s*" + NUM, re.I)]
 # 아랫면(판 뒤쪽) 가공: '(아래)'·'뒷면'·'이면'·'반대면'·'(반대쪽)'·'밑면'·'BACK SIDE'·'OPP SIDE'·'FROM BACK'·괄호 없는 'FAR SIDE'
-BOTTOM_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|반대\s*면|\(\s*반대\s*쪽\s*\)|밑면|BOTTOM|BACK\s*SIDE|OPP(?:OSITE|\.)?\s*SIDE|FROM\s*(?:THE\s*)?BACK|(?<!\()FAR\s*SIDE(?!\s*\))", re.I)
+BOTTOM0_RE = re.compile(r"\(\s*아래\s*\)|뒷면|이면|BOTTOM|BACK\s*SIDE", re.I)
+# 새 낱말은 자리파기·카운터보어 글에서만, '반대면 동일'·'밑면 기준'·'FAR SIDE C0.5'처럼 다른 뜻으로 쓴 것은 빼고
+BOTTOM1_RE = re.compile(r"반대\s*면|\(\s*반대\s*쪽\s*\)|밑면|OPP(?:OSITE|\.)?\s*SIDE|FROM\s*(?:THE\s*)?BACK|(?<!\()FAR\s*SIDE(?!\s*\))", re.I)
+
+
+def _bottom1(s):
+    m = BOTTOM1_RE.search(s)
+    if m and re.search(r"⌴|카운터\s*보어|자리\s*파기|C'?BORE|COUNTERBORE|SPOT\s*FACE|S\.?F\b", s, re.I) and not re.match(r"\s*(동일|기준|평탄|같|C\s*\d|ONLY|SAME)", s[m.end():], re.I):
+        return m
+    return None
+
+
+class _Bottom:
+    def search(self, s):
+        return BOTTOM0_RE.search(s) or _bottom1(s)
+
+
+BOTTOM_RE = _Bottom()
 HEIGHT_RE = re.compile(r"(?:높이|HEIGHT|H)\s*[:=]?\s*" + NUM, re.I)
 BOSS_RE = re.compile(r"보스|BOSS", re.I)
 ISLAND_RE = re.compile(r"섬|ISLAND", re.I)
