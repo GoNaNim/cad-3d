@@ -230,7 +230,10 @@ def _split_texts(texts):
         if bm:
             r = BOLT_FOR.sub(" ", s)
             mj = float(re.search(r"M\s*(\d+(?:\.\d+)?)", bm.group(0), re.I).group(1))
-            if any(float(x.group(1)) >= mj for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", r)):
+            # 개수가 붙은 나사('4-M6 SCREW'), 볼트 원(PCD·원주·B.C.) 글이면 탭 주기일 수 있어 지우지 않는다. 지나가는 구멍은 호칭~1.4배
+            counted = re.search(r"\d\s*[-xX×]\s*M\s*\d", bm.group(0), re.I) or re.search(r"\d\s*[-xX×]\s*$", s[:bm.start()])
+            circle = re.search(r"PCD|P\.C\.D|원주|피치\s*원|B\.\s*C\.|BOLT\s*CIRCLE", s, re.I)
+            if not counted and not circle and any(mj <= float(x.group(1)) <= 1.4 * mj for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", r)):
                 s = re.sub(r"[,;\s]+$", "", re.sub(r"\s+", " ", r)).strip()
                 t = _with_text(t, s)
         # 한 줄에 구멍과 자리를 함께 적은 주기('4-Ø6.6 관통, Ø11 자리파기 깊이 6.5'): 두 Ø로 나눠 따로 읽는다(뒤 자리 깊이가 앞 관통 구멍 깊이가 되지 않게)
@@ -302,8 +305,8 @@ def parse_notes(texts, warn):
             major = float(tm.group(2))
             return next((x for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", part) if 0.6 * major < float(x.group(1)) < major), None)
         # 'Ø6.6 관통 (M6 볼트용)'처럼 호칭보다 큰 구멍을 앞에 적고 나사를 뒤에 덧붙인 글은 볼트 구멍(탭 아님)
-        # 볼트 구멍('Ø6.6 관통 (M6 볼트용)'): 나사 앞의 Ø가 호칭~1.3배이고 PCD·원주·자리파기·카운터보어 글이 없을 때만. 그 밖의 큰 Ø는 나사와 따로인 치수
-        bolt_hole = bool(tm) and not re.search(r"탭|TAP", s, re.I) and not re.search(r"PCD|P\.C\.D|원주|피치\s*원|자리\s*파기|카운터\s*보어|C['’]?\s*BORE|S\.?F\b|SPOT", s, re.I) and not (THRU_RE.search(s[tm.end():]) or _find_depth(s[tm.end():])) and any(float(tm.group(2)) <= float(x.group(1)) <= 1.3 * float(tm.group(2)) for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", s[:tm.start()]))
+        # 볼트 구멍('Ø6.6 관통 (M6 볼트용)'): 나사 앞의 Ø가 호칭~1.4배이고 PCD·원주·자리파기·카운터보어 글이 없을 때만. 그 밖의 큰 Ø는 나사와 따로인 치수
+        bolt_hole = bool(tm) and not re.search(r"탭|TAP", s, re.I) and not re.search(r"PCD|P\.C\.D|원주|피치\s*원|자리\s*파기|카운터\s*보어|C['’]?\s*BORE|S\.?F\b|SPOT", s, re.I) and not (THRU_RE.search(s[tm.end():]) or _find_depth(s[tm.end():])) and any(float(tm.group(2)) <= float(x.group(1)) <= 1.4 * float(tm.group(2)) for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", s[:tm.start()]))
         if tm and not bolt_hole and float(tm.group(2)) <= 64 and (not DRILL_RE.search(s[:tm.start()]) or drill_dia(s[:tm.start()])) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
             # 드릴을 먼저 적은 주기('Ø5 ↧13 M6x1 ↧9', 'Ø5 깊이 13, M6x1 깊이 9'): 나사 앞은 기초 구멍, 뒤는 나사
             pre = s[:tm.start()]
