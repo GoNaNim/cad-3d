@@ -59,7 +59,19 @@ def _tap_search(s):
 DRILL_RE = re.compile(r"드릴|기초\s*구멍|밑\s*구멍|DRILL|TAP\s*DRILL|下穴", re.I)
 TAPWORD_RE = re.compile(r"탭|TAP", re.I)
 # 왼나사: CAM 탭 사이클은 오른나사만 내므로 알린다
-LH_RE = re.compile(r"(^|[^A-Za-z])LH([^A-Za-z]|$)|왼\s*나사|좌\s*나사|LEFT[-\s]*HAND", re.I)
+# 왼나사 표기: LH, L.H., 왼나사·좌나사·역나사, 왼탭·좌탭, LEFT HAND. 'LEFT'만, '(좌)'·'좌측'은 자리 뜻일 수도 있어 알린다
+LH_RE = re.compile(r"(^|[^A-Za-z])L\.?\s?H\.?([^A-Za-z]|$)|(왼|좌|역)\s*나사|(왼|좌)\s*탭|LEFT[-\s]*HAND", re.I)
+LH_DOUBT = re.compile(r"(^|[^A-Za-z])LEFT([^A-Za-z]|$)|\(\s*좌\s*\)|좌측|왼쪽|역\s*탭|역방향|CCW", re.I)
+PITCH_WORD = re.compile(r"^\s*,?\s*(?:P|PITCH|피치)\s*[=:]?\s*(\d+(?:\.\d+)?)(?![\d.])", re.I)
+THREAD_ANY = re.compile(r"(?<![A-Za-z])M\s*\d+(?:\.\d+)?(?![\d.])")
+
+
+def _lh_of(s, warn):
+    if LH_RE.search(s):
+        return True
+    if LH_DOUBT.search(s):
+        warn(f"'{s}': 왼나사 표시인지 알 수 없는 글이 있습니다. 오른나사로 읽었으니 나사 방향을 확인해 주세요.")
+    return False
 # 탭 기초 구멍(보통 나사, 웹 CAD 구멍 마법사·CAM과 같은 값). 없는 크기는 지름 − 피치
 TAP_DRILL = {"M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0, "M8": 6.8, "M10": 8.5, "M12": 10.2, "M16": 14.0}
 
@@ -234,7 +246,7 @@ def parse_notes(texts, warn):
                               count=xt["count"] or int((c2 and (c2.group(1) or c2.group(2))) or 0), size=xt["size"], pitch=xt["pitch"],
                               tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
                               drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None,
-                              lh=bool(LH_RE.search(s)), std=xt["std"], major=xt["major"], drill_est=xt["drill_est"]))
+                              lh=_lh_of(s, warn), std=xt["std"], major=xt["major"], drill_est=xt["drill_est"]))
             continue
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
@@ -244,7 +256,11 @@ def parse_notes(texts, warn):
             di = dm_.start() if dm_ else -1
             tap_part, drill_part = (s[:di], s[di:]) if di > tm.start() else (s, "")
             size = _size_name(float(tm.group(2)))
-            pitch = float(tm.group(3)) if tm.group(3) else coarse_of(size)
+            # 피치는 'M8×1'뿐 아니라 'M8 P1.0'·'M8 피치 1'·'M8 PITCH 1'로도 적는다
+            pw = None if tm.group(3) else PITCH_WORD.match(s[tm.end():])
+            pitch = float(tm.group(3)) if tm.group(3) else float(pw.group(1)) if pw else coarse_of(size)
+            if len(THREAD_ANY.findall(s)) > 1:
+                warn(f"'{s}': 한 글에 나사가 둘 이상 적혀 있어 앞의 {tm.group(0).strip()}만 읽었습니다. 나머지 나사는 그려진 구멍과 함께 확인해 주세요.")
             td, tthru = _depth_in(tap_part), bool(THRU_RE.search(tap_part))
             dm, dd = re.search(r"Ø\s*(\d+(?:\.\d+)?)", drill_part), _depth_in(drill_part)
             c2 = COUNT2_RE.search(s[tm.end():])
@@ -252,7 +268,7 @@ def parse_notes(texts, warn):
                               count=int(tm.group(1) or (c2 and (c2.group(1) or c2.group(2))) or 0), size=size, pitch=pitch,
                               tap_depth=None if tthru else (float(td.group(1)) if td else None), through=tthru,
                               drill=float(dm.group(1)) if dm else None, drill_depth=float(dd.group(1)) if dd else None,
-                              lh=bool(LH_RE.search(s))))
+                              lh=_lh_of(s, warn)))
             continue
         # 기초 구멍 줄만 따로 적힌 경우('드릴 Ø5 깊이 15'): 가까운 탭 줄에 붙인다(parse_notes_at에서)
         if hole and DRILL_RE.search(s):

@@ -39,6 +39,7 @@ class Text:
     h: float = 0.0          # 글 높이(치수 글 ↔ 치수선 짝짓기)
     rot: float = 0.0        # 글 방향(라디안)
     aligned: bool = False   # 맞춤점 기준 글(시작점을 모름)
+    mid: tuple | None = None  # 글 한 자의 가운데(붙임점에서 어림): 글자 기호를 원과 짝지을 때
 
 
 @dataclass
@@ -158,7 +159,21 @@ def read_sheet(doc, ignore_patterns):
             raw = e.plain_text() if t == "MTEXT" else e.dxf.text
             al = t == "TEXT" and bool(e.dxf.get("halign", 0) or e.dxf.get("valign", 0))
             h = float(e.dxf.get("char_height" if t == "MTEXT" else "height", 0) or 0)
-            texts.append(Text(decode_text(raw), _text_pos(e), layer, h, math.radians(float(e.dxf.get("rotation", 0) or 0)), al))
+            rot = math.radians(float(e.dxf.get("rotation", 0) or 0))
+            pos = _text_pos(e)
+            # TEXT는 halign·valign, MTEXT는 attachment_point(1 왼쪽 위 … 9 오른쪽 아래)
+            if t == "MTEXT":
+                a = int(e.dxf.get("attachment_point", 1) or 1)
+                col, row = (a - 1) % 3, (-0.5, 0.0, 0.5)[min(2, (a - 1) // 3)]
+            elif al:
+                h72, v73 = int(e.dxf.get("halign", 0) or 0), int(e.dxf.get("valign", 0) or 0)
+                col = 1 if h72 in (1, 3, 4, 5) else 2 if h72 == 2 else 0
+                row = 0.0 if h72 == 4 or v73 == 2 else -0.5 if v73 == 3 else 0.5
+            else:
+                col, row = 0, 0.5
+            ox, oy = (0.35, 0.0, -0.35)[col] * h, row * h
+            mid = (pos[0] + ox * math.cos(rot) - oy * math.sin(rot), pos[1] + ox * math.sin(rot) + oy * math.cos(rot))
+            texts.append(Text(decode_text(raw), pos, layer, h, rot, al, mid))
             continue
         if t == "TOLERANCE":
             # AutoCAD 기하 공차 개체: GDT 글꼴 글자와 %%v 칸 나눔을 그대로 남겨 gdt.py가 읽는다
