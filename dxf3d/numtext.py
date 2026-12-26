@@ -14,13 +14,15 @@ def dotted(s):
 
 # 숫자 뒤에 와서 그 숫자를 mm로 읽으면 안 되는 것: 인치·cm·m·µm, 분수, 범위, 천 단위 쉼표, '1 1/2'
 _UNIT = r"[\"”″'′´]|cm(?![A-Za-z])|㎝|센[티치]|인치|inch|in(?![A-Za-z가-힣])|m(?![A-Za-z\d²³])|미터|[uµμ]m|㎛|마이크로|mil|thou|ft(?![A-Za-z])|피트"
-_COUNT = r"\d+\s*(?:개|곳|군데|EA|PL|HOLES?)"  # 뒤에 붙은 개수 '깊이 10 4개'
+_COUNT = r"\d+\s*-?\s*(?:개|곳|군데|EA|PL|HOLES?|X(?![A-Za-z\d]))"  # 뒤에 붙은 개수 '깊이 10 4개'
 _BAD = re.compile(r"^(?:\s*(?:" + _UNIT + r")|\s*/\d|\s*[~∼〜]\s*\d|,\d|\.\d|\s+\d+/\d(?!\d*\s*(?:[\"”″]|''|inch|인치)?\s*(?:DP|DEEP|깊이))|-\d+/\d)", re.I)
 # 깊이·높이·두께의 숫자 뒤: 알아본 것만 받는다. 막을 것을 하나씩 적으면 새 꼴(2D, 10-12, 1O)이 계속 샌다
 _MM = re.compile(r"^\s*(?:mm|㎜|밀리(?:미터)?)(?![A-Za-z])", re.I)
 _RANGE = re.compile(r"^\s*(?:(?:[-–—~∼〜]|to)\s*(?!0(?:\D|$))(?!" + _COUNT + r")\d|[-–—]\s*\d+['′])", re.I)
-_WORD = "이상|이하|최대|최소|까지|정도|으로|로|은|는|을|를|에|이|의|만|관통|탭|가공|구멍|드릴|홈|포켓|면|위|아래|앞|뒤|양|개|곳|군데"
-_NEXT = re.compile(r"^(?:$|[)\]}>,.;:(\[±+%&\-–/Ø⌀∅_]|(?:" + _WORD + r")|(?:MIN|MAX|TYP|EA|PL|DP|DEEP|DEPTH|THRU|TAP|REF)(?![a-z])|M\d|\s+(?!\d|[?×xX*]|D(?![A-Za-z])|to\s*\d)|\s+(?:" + _COUNT + r"|\d+\s*-\s*(?:Ø|M\d)|\d+(?:\.\d+)?\s*[×xX*]\s*\d))", re.I)
+# 숫자를 믿을 수 없게 하는 말: '12 (?)', '12 또는 15', '12 → 15', '12 미정', '12 이상 15 이하', '12 배', '12 .5'. 바로 뒤가 개수 낱말이면('DEEP 4 PLACES') 깊이가 아니라 개수다
+_DOUBT = re.compile(r"^\s*(?:\(?\s*(?:\?|미정|확인|TBD|TBC)|(?:또는|혹은|or(?![A-Za-z]))|→|->|(?:이상|초과)\s*\d|(?:dm|배|O)(?![A-Za-z가-힣])|\.\s*[.\d]|-?\s*(?:개(?!별)|곳|군데|EA(?![A-Za-z])|PL(?:ACES?|CS?)?(?![A-Za-z])|HOLES?(?![A-Za-z])))", re.I)
+_WORD = "이상|이하|최대|최소|까지|정도|으로|로|은|는|을|를|에|이|의|만|관통|탭|가공|구멍|드릴|홈|포켓|면|위|아래|앞|뒤|양"
+_NEXT = re.compile(r"^(?:$|[)\]}>,.;:(\[±+%&\-–/Ø⌀∅_]|(?:" + _WORD + r")|(?:MIN|MAX|TYP|DP|DEEP|DEPTH|THRU|TAP|REF)(?![a-z])|M\d|\s+(?!\d|[?×xX]|\*\s*\d|D(?![A-Za-z])|to\s*\d)|\s+(?:" + _COUNT + r"|\d+\s*-\s*(?:Ø|M\d)|\d+(?:\.\d+)?\s*[×xX*]\s*\d))", re.I)
 
 
 def odd(s, m, strict=False):
@@ -31,14 +33,14 @@ def odd(s, m, strict=False):
     rest = s[m.end():]
     mm = _MM.match(rest)
     if mm:
-        return bool(strict) and bool(_RANGE.match(rest[mm.end():]))
+        return bool(strict) and bool(_RANGE.match(rest[mm.end():]) or _DOUBT.match(rest[mm.end():]))
     if _BAD.match(rest):
         return True
     if not strict:
         return False
     if strict == "thick":
         rest = re.sub(r"^\s*[×xX*]\s*\d.*$", "", re.sub(r"^\s*t(?![A-Za-z])", "", rest, flags=re.I), flags=re.S)
-    return bool(_RANGE.match(rest)) or not _NEXT.match(rest)
+    return bool(_RANGE.match(rest)) or bool(_DOUBT.match(rest)) or not _NEXT.match(rest)
 
 
 # DXF 머리글의 $INSUNITS → (이름, mm로 몇). mm(4)와 단위 없음(0)은 None

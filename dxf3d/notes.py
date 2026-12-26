@@ -176,8 +176,25 @@ def parse_thickness(texts, warn=lambda _m: None):
     return found
 
 
+def _depth_before(s):
+    """숫자가 앞에 오는 꼴: 'Ø10 12 DEEP 4 PLACES', 'Ø10 12DP'. 낱말 뒤에 깊이 숫자가 또 있으면('Ø11 DP 6') 뒤의 것이 깊이다."""
+    m = re.search(r"(?:^|\s)(\d+(?:\.\d+)?|\.\d+)\s*(?:mm)?\s*(?:DEEP|DP)(?![A-Za-z])", s, re.I)
+    if not m:
+        return None
+    before, after = s[:m.start()].strip(), s[m.end():]
+    if re.search(r"[Ø⌀∅×*/~∼\-–,]$|(?:^|[^A-Za-z])(?:M|x|to|or)$|또는$|(?:^|\s)[\d.]+$", before, re.I):
+        return None  # 지름, 범위의 뒤쪽, 띄어 쓴 숫자
+    if re.match(r"^\s*[:=]?\s*\.?\d", after) and not re.match(r"^\s*\d+\s*-?\s*(?:EA|PL|HOLES?|X(?![A-Za-z\d])|개|곳|군데)", after, re.I):
+        return None
+    return m
+
+
+def _find_depth(s):
+    return _depth_before(s) or DEPTH_RE.search(s)
+
+
 def _depth_in(part):
-    m = DEPTH_RE.search(part)
+    m = _find_depth(part)
     return None if odd(part, m, True) else m
 
 
@@ -185,7 +202,7 @@ def parse_notes(texts, warn):
     notes = []
     for t in texts:
         s = t.text.strip()
-        d0 = DEPTH_RE.search(s)
+        d0 = _find_depth(s)
         thru = THRU_RE.search(s)
         # 깊이라고 적혔는데 숫자를 mm로 읽을 수 없으면(인치, cm, 분수, 범위, 숫자 없음) 앞 숫자만 쓰거나 관통으로 만들지 않는다
         bad = odd(s, d0, True) or (not d0 and not thru and bool(DEPTH_WORD_RE.search(s)))

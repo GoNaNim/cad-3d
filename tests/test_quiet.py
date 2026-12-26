@@ -67,7 +67,8 @@ def test_decimal_comma(tmp_path):
 
 
 @pytest.mark.parametrize("d", ['0.5"', '1/2"', "2cm", "2 cm", "10~12", "1,200", "?", "3 inch", "2D", "1.5D", "2×D", "2 D", "0.5t", "1 1/2", '1 1/2"', '1-1/2"', "1'",
-                               "1'-2\"", "10-12", "10 - 12", "10 to 12", "10mm-12mm", "12um", "12 µm", "12mil", "12 thou", "1O", "1 2", "1e1", "12E", "12?", "5×2", "5,3곳"])
+                               "1'-2\"", "10-12", "10 - 12", "10 to 12", "10mm-12mm", "12um", "12 µm", "12mil", "12 thou", "1O", "1 2", "1e1", "12E", "12?", "5×2", "5,3곳",
+                               "12 (?)", "12 또는 15", "12 or 15", "12 → 15", "12 미정", "12 확인 요", "12 dm", "12 배", "12 이상 15 이하", "12 O", "12..5", "12 .5"])
 def test_depth_not_mm(tmp_path, d):
     a = run(tmp_path, note=f"Ø10 깊이 {d}")
     assert "깊이를 읽지 못함" in a["물음"], d
@@ -75,7 +76,7 @@ def test_depth_not_mm(tmp_path, d):
 
 
 @pytest.mark.parametrize("d,v", [("12", 12), ("12mm", 12), (".5", 0.5), ("12 mm", 12), ("12mm 이상", 12), ("12 MIN", 12), ("12±0.1", 12), ("12 -0.1", 12),
-                                 ("12 +0.1/0", 12), ("12%%p0.1", 12), ("12까지", 12), ("12 4개", 12), ("12, 4개", 12), ("12, 양면 모따기", 12), ("12-1개", 12), ("12)", 12)])
+                                 ("12 +0.1/0", 12), ("12%%p0.1", 12), ("12까지", 12), ("12 4개", 12), ("12, 4개", 12), ("12, 양면 모따기", 12), ("12-1개", 12), ("12 4-PL", 12), ("12 4X", 12), ("12 *", 12), ("12 orange", 12), ("12)", 12)])
 def test_depth_mm(tmp_path, d, v):
     a = run(tmp_path, note=f"Ø10 깊이 {d}")
     assert "읽지 못함" not in a["물음"] and hole_depths(a) == [v]
@@ -113,3 +114,19 @@ def test_strict_more(tmp_path):
         assert "두께 글" in run(tmp_path, note="Ø10 관통", thick=t)["말"], t
     for t in ["t20", "t20 SS400", "t20×100×60", "두께 20t", "t20mm", "t20-SS400", "t20, 2EA"]:
         assert "두께 글" not in run(tmp_path, note="Ø10 관통", thick=t)["말"], t
+
+
+@pytest.mark.parametrize("t,v", [("Ø10 12 DEEP", 12), ("Ø10 12DP", 12), ("Ø10 12 DEEP 4 PLACES", 12), ("4-Ø10 DP 12", 12), ("Ø10 DP12", 12), ("Ø10H7 DP 12", 12), ("Ø10 12mm DEEP", 12)])
+def test_depth_before(tmp_path, t, v):
+    assert hole_depths(run(tmp_path, note=t)) == [v]
+
+
+@pytest.mark.parametrize("t", ["Ø10 10-12 DEEP", "Ø10 10 to 12 DEEP", "Ø10 1,200 DEEP", "Ø10 2D DEEP", "Ø10 10-12 DEEP 4 PLACES", "Ø10 1/2 DEEP 4 HOLES"])
+def test_depth_before_bad(tmp_path, t):
+    assert "깊이를 읽지 못함" in run(tmp_path, note=t)["물음"]
+
+
+def test_fit_n9():
+    from dxf3d.iso286 import fit_deviation as f
+    um = lambda d, c: "x" if f(d, c) is None else "/".join(f"{round(v * 1000):g}" for v in f(d, c))
+    assert [um(8, "N9"), um(25, "N9"), um(3, "N9"), um(6, "P9"), um(25, "K9")] == ["0/-36", "0/-52", "-4/-29", "-12/-42", "x"]
