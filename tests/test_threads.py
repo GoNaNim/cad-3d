@@ -102,3 +102,14 @@ def test_drill_first_and_thru_drill(text, td, d):
     from dxf3d.notes import parse_notes
     (n,) = parse_notes([_T(text)], lambda m: None)
     assert (n.kind, n.tap_depth, n.depth, n.through) == ("tap", td, d, False)
+
+
+@pytest.mark.parametrize("text,kind,td", [
+    ("4-Ø6.6 관통 (M6 볼트용)", "hole", None), ("Ø6.6 THRU FOR M6 SCREW", "hole", None), ("Ø6.6 깊이 10 (M6용)", "hole", None),
+    ("4-M6×1 깊이 9 PCD Ø30", "tap", 9.0), ("M6 깊이 9, Ø9 자리파기 깊이 2", "tap", 9.0),
+])
+def test_big_dia_is_not_tap_drill(text, kind, td):
+    # 호칭보다 큰 Ø(볼트 구멍·PCD·자리파기)는 기초 구멍이 아니다
+    from dxf3d.notes import parse_notes
+    n = parse_notes([_T(text)], lambda m: None)[0]
+    assert n.kind == kind and (kind != "tap" or (n.tap_depth == td and n.drill in (None, 5.0)))

@@ -251,13 +251,21 @@ def parse_notes(texts, warn):
         # 탭(앞쪽)과 기초 구멍(드릴 …) 부분을 나눠 읽는다. 'M' 글자 하나로 오인하지 않게
         # 나사 크기 64 이하, 그리고 깊이·관통·탭·피치·개수·기초 구멍 중 하나가 함께 있어야 탭으로 본다
         tm = _tap_search(s)
-        if tm and float(tm.group(2)) <= 64 and (not DRILL_RE.search(s[:tm.start()]) or re.search(r"[Ø⌀]\s*\d", s[:tm.start()])) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
+        # 기초 구멍 지름: 나사 호칭보다 작은 Ø만(볼트 통과 구멍 Ø6.6·PCD Ø30·자리파기 Ø9는 아님)
+        def drill_dia(part, tm=tm):
+            if not tm:
+                return None
+            major = float(tm.group(2))
+            return next((x for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", part) if 0.6 * major < float(x.group(1)) < major), None)
+        # 'Ø6.6 관통 (M6 볼트용)'처럼 호칭보다 큰 구멍을 앞에 적고 나사를 뒤에 덧붙인 글은 볼트 구멍(탭 아님)
+        bolt_hole = bool(tm) and not re.search(r"탭|TAP", s, re.I) and any(float(x.group(1)) >= float(tm.group(2)) for x in re.finditer(r"[Ø⌀]\s*(\d+(?:\.\d+)?)", s[:tm.start()]))
+        if tm and not bolt_hole and float(tm.group(2)) <= 64 and (not DRILL_RE.search(s[:tm.start()]) or drill_dia(s[:tm.start()])) and (d0 or thru or TAPWORD_RE.search(s) or tm.group(3) or tm.group(1) or DRILL_RE.search(s)):
             # 드릴을 먼저 적은 주기('Ø5 ↧13 M6x1 ↧9', 'Ø5 깊이 13, M6x1 깊이 9'): 나사 앞은 기초 구멍, 뒤는 나사
             pre = s[:tm.start()]
-            drill_first = bool(re.search(r"[Ø⌀]\s*\d", pre))
+            drill_first = bool(drill_dia(pre))
             # 나사 뒤의 기초 구멍 부분: '드릴' 글, 'Ø5', 'THRU DRILL'(관통 드릴) 가운데 가장 앞
             rest = s[tm.end():]
-            cuts = [m.start() + tm.end() for m in (DRILL_RE.search(rest), re.search(r"[Ø⌀]\s*\d", rest), re.search(r"(관통|THRU)\s*(DRILL|드릴)", rest, re.I)) if m]
+            cuts = [m.start() + tm.end() for m in (DRILL_RE.search(rest), drill_dia(rest), re.search(r"(관통|THRU)\s*(DRILL|드릴)", rest, re.I)) if m]
             di = min(cuts) if cuts else -1
             if drill_first:
                 tap_part, drill_part = s[tm.start():], pre
