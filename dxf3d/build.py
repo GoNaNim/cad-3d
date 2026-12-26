@@ -103,6 +103,11 @@ class Region:
     host_of: dict
 
 
+def _tap_key(n):
+    """나사 주기의 나사 정체(규격·크기·피치·왼나사). 구멍 주기는 빈 문자."""
+    return f"{n.std or ''}{n.size}|{n.pitch}|{'LH' if n.lh else ''}" if n.kind == "tap" else ""
+
+
 def _r(x):
     return round(x, 3)
 
@@ -372,6 +377,13 @@ def _resolve_by_hidden(amb, sheet, front, side_view, side_kind, place, gap, T, t
             names = ", ".join(f"'{n.text}'" for n in ns)
             warn(f"{f.label()}은 같은 지름 주기가 여럿({names})이라 깊이를 가리지 못했습니다. 보고서 '고르기'에서 골라 주세요.")
             opts = []
+            if len({_tap_key(n) for n in ns}) > 1:
+                # 나사(크기·피치·왼나사)가 다른 주기가 섞임: 깊이만 고르면 나사가 말없이 하나로 정해지므로 주기째 고른다
+                for n in ns:
+                    if f"'{n.text}'" not in [o[0] for o in opts]:
+                        opts.append((f"'{n.text}'", n))
+                ask(f, f"{f.label()}: 같은 지름 주기가 여럿이라 어느 주기인지 모릅니다", opts)
+                continue
             for n in ns:
                 d = THRU if n.depth is None else n.depth
                 if d not in [o[1] for o in opts]:
@@ -656,6 +668,33 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                         n.dia, n.major = n.drill, (n.major if n.std else float(n.size[1:]))
                     notes.append(n)
     notes.sort(key=lambda n: rank[n.kind] - (0.5 if getattr(n, "pin", None) else 0))
+    # 글자 표시: 같은 지름인데 깊이·나사가 다른 구멍 묶음은 주기 끝 '(A)'와 원 옆 'A' 글자로 가른다(웹 부품도가 이렇게 그림).
+    # 같은 지름의 구멍 주기가 모두 글자를 달았을 때만 그 글자 옆 원으로 좁힌다(하나라도 없으면 숨은선·고르기로)
+    plan_circles = [f for f in faces if f.side == "top" and f.kind == "원"]
+
+    def tag_of(n):
+        m = re.search(r"\(([A-Z])\)\s*(?:/|$)", n.text)
+        return m.group(1) if m else None
+
+    def near_tag(t, dia):
+        q = ((t.pos[0] - plan.bbox[0]) * s, (t.pos[1] - plan.bbox[1]) * s)
+        cs = [f for f in plan_circles if _num_close(f.dia, dia)]
+        c = min(cs, key=lambda f: math.dist(f.center, q), default=None)
+        return c if c is not None and math.dist(c.center, q) < max(15 * s, c.dia * 2) else None
+
+    hole_notes = [n for n in notes if hole_like(n) and not getattr(n, "pin", None)]
+    for n in hole_notes:
+        tag = tag_of(n)
+        if not tag or not all(m is n or not _num_close(m.dia, n.dia) or tag_of(m) for m in hole_notes):
+            continue
+        cs = []
+        for t in texts:
+            if t.text.strip() == tag:
+                c = near_tag(t, n.dia)
+                if c is not None and c not in cs:
+                    cs.append(c)
+        if cs:
+            n.tagged = cs
 
     def host_top(f):
         return top.host_of.get(f.comp) if f.side == "top" else None
@@ -722,6 +761,9 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         # 구멍표 줄: 그 자리의 원만
         if getattr(n, "pin", None):
             pool = [f for f in pool if f.side == "top" and f.kind == "원" and math.dist(f.center, n.pin) < 0.05]
+        # 글자 표시로 고른 원(같은 지름 주기가 모두 글자를 달았을 때)
+        if getattr(n, "tagged", None):
+            pool = [f for f in pool if not (f.side == "top" and f.kind == "원" and _num_close(f.dia, n.dia)) or any(f is c for c in n.tagged)]
         hits = []
         for f in pool:
             if (hole_like(n) or n.kind in ("boss", "island", "csk")) and f.kind == "원" and _num_close(f.dia, n.dia):
@@ -797,11 +839,11 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
 
     # 같은 지름에 깊이가 다른 구멍 주기가 같은 원들에 걸리면, 원마다 어느 주기인지 정면·측면 숨은선으로 가른다
     def depth_key(n):
-        return "T" if n.depth is None else n.depth
+        return ("T" if n.depth is None else n.depth, _tap_key(n))
 
     def conflict(n, hits):
         return hole_like(n) and not getattr(n, "pin", None) and any(
-            m is not n and hole_like(m) and not getattr(m, "pin", None) and _num_close(m.dia, n.dia) and (depth_key(m) != depth_key(n) or m.kind != n.kind) and
+            m is not n and hole_like(m) and not getattr(m, "pin", None) and not (getattr(n, "tagged", None) and getattr(m, "tagged", None)) and _num_close(m.dia, n.dia) and (depth_key(m) != depth_key(n) or m.kind != n.kind) and
             any(f in hits and f.side == "top" for f in hits_of(m)) for m in notes)
 
     amb = []
@@ -1372,7 +1414,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
                 return r
         return None
     for f in faces:
-        if f.side != "top" or f.kind != "원" or f.tap or f.xtap or f.partial:
+        if f.side != "top" or f.kind != "원" or f.tap or f.xtap or f.partial or f.pending:
             continue
         ar = thread_arc(f)
         if not ar:
@@ -1762,6 +1804,7 @@ def convert(dxf_path, out_dir=None, thickness=None, pocket_depth=None, gap=0.05,
         "고르기": choices,          # 해석이 둘 이상인 곳: 만들지 않고 남김(웹 CAD 확인 창에서 고름). 도면 전체 물음('키' 있음)은 --pick으로
         "탭": [{"형상": f.label(), "크기": f.tap["size"], "피치": f.tap["pitch"], "기초_구멍": f.dia,
                "탭_깊이": ("관통" if f.depth == THRU else f.tap["tap_depth"]), "드릴_깊이": ("관통" if f.depth == THRU else f.depth), "근거": f.tap["note"],
+               **({"자리": [_r(c) for c in f.center]} if f.center is not None else {}),
                **({"왼나사": True} if f.tap.get("lh") else {})}
               for f in faces if f.tap],
         "부품_정보": part_info,      # 끼워맞춤·지름 공차, 길이 공차, 일반 공차, 품명, 재질
